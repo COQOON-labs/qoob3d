@@ -133,6 +133,21 @@ caches the answer by the bytes of the file and its literally imported modules.
 - **Idle shutdown** (WS-PRE-05): the service stops after `[service] idle_min` (default 30,
   fractions allowed, read at start) without allowed requests and without unfinished jobs; a
   job that ends starts the idle time anew. Refused requests (403) do not keep it alive.
+- **A service never outlives its executable** (WS-PRE-07). Finding of 2026-12-10: a service
+  that ran through a new build of `qoob3d` started its next workers from the new file. The
+  workers wrote cache entries under keys with their kernel fingerprint (WS-PRE-02), the
+  service expected keys with its own, so every part was `outdated` right after its build, no
+  check ran and nothing could be saved; a restart of the clients did not help, the service
+  is a process of its own. Now the pool remembers size and modification time of the
+  executable at its start (`pool::Program`; not the inode, which changes whenever cargo copies
+  the built program into place) and starts a worker only while they are unchanged, looking
+  before and after the start. The idle thread looks every second: once the file was replaced
+  or is gone and neither a job nor a request runs, the service stops, and the next client
+  starts the new program. Jobs that run go on with the warm workers of the old build; a
+  request that needs a worker when none is left fails with kind `crash` and a message that
+  says to run it again. `Client::connect` looks again while it waits, so a service that
+  stops meanwhile (this way or idle) is followed by a new one instead of being reported as
+  busy; it starts at most one service per call and no longer tries the lock once it did.
 
 ### Machine-wide worker budget
 
@@ -189,6 +204,11 @@ pure Rust; a hand-written parser or hash would cost more to maintain. `qoob3d-pr
   against an idle machine.
 - Tests give every project its own runtime folder (`QOOB3D_RUNTIME_DIR`), so they never take
   slots of the user's services.
+- A new build ends the running services within about a second once they have nothing to do;
+  the next call pays their start again (workers, discovery), the cache is kept. An app
+  window that was open keeps polling and shows the project again when a client has started
+  the new service (the app's poller starts none itself, AG-HD-05).
+- A program rewritten with the same size and modification time is not seen as replaced.
 
 ## Rejected alternatives
 
@@ -231,5 +251,5 @@ pure Rust; a hand-written parser or hash would cost more to maintain. `qoob3d-pr
   `crates/qoob3d-project/src/client.rs`, `crates/qoob3d-kernel/src/script/project.rs`,
   `crates/qoob3d-kernel/src/script/limits.rs`, `crates/qoob3d-core/src/project/layout.rs`
 - Requirements: `docs/requirements/agent.md` (AG-HD-01 … AG-HD-09, AG-PJ-05, sections 2–6),
-  `docs/requirements/workspace.md` (WS-PRE-01 … WS-PRE-06)
+  `docs/requirements/workspace.md` (WS-PRE-01 … WS-PRE-07)
 - Related: ADR-0053, ADR-0054, ADR-0057

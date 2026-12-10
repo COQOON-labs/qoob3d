@@ -5,7 +5,9 @@
 //! in this process. One service per folder: `.qoob3d/service.lock` is held
 //! with an OS file lock, which also makes a stale `service.json` harmless.
 //! Every request needs the token of this start from `service.json`, a local
-//! `Host` and no `Origin` (AG-HD-03, ADR-0055).
+//! `Host` and no `Origin` (AG-HD-03, ADR-0055). A service never outlives its
+//! executable (WS-PRE-07): once another file took its place, the service
+//! stops as soon as nothing runs, and the next client starts the new program.
 
 mod bench;
 mod checks;
@@ -81,6 +83,8 @@ pub(crate) struct Service {
     requests: AtomicU64,
     /// When the last allowed request came or ended (WS-PRE-05).
     last_request: Mutex<Instant>,
+    /// Allowed requests that are being answered (WS-PRE-07).
+    answering: AtomicUsize,
     /// The machine-wide worker budget (WS-PRE-06).
     slots: Slots,
     /// Slots this service holds, and requests that wait for one.
@@ -102,6 +106,23 @@ struct Held<'a> {
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.service.slots_held.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// An allowed request that is being answered, counted until its reply is
+/// written (WS-PRE-07).
+struct Answering<'a>(&'a AtomicUsize);
+
+impl<'a> Answering<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -171,6 +192,7 @@ pub fn serve(dir: &Path) -> anyhow::Result<()> {
         stopping: AtomicBool::new(false),
         requests: AtomicU64::new(0),
         last_request: Mutex::new(Instant::now()),
+        answering: AtomicUsize::new(0),
         slots: Slots::new(),
         slots_held: AtomicUsize::new(0),
         slots_waiting: AtomicUsize::new(0),
@@ -313,13 +335,21 @@ impl Service {
     }
 
     /// Stops the service after `idle` without requests and without jobs
-    /// (WS-PRE-05); a job that ends starts the idle time anew.
+    /// (WS-PRE-05); a job that ends starts the idle time anew. And stops
+    /// it once its executable was replaced and neither a job nor a request
+    /// runs (WS-PRE-07): its workers would be another build than itself, so
+    /// the next client starts the new program instead.
     fn watch_idle(&self, idle: Duration) {
         let mut quiet_since = Instant::now();
         while !self.stopping.load(Ordering::SeqCst) {
             std::thread::sleep(IDLE_TICK.min(idle));
             if self.lock().jobs.values().any(|j| !j.state.finished()) {
                 quiet_since = Instant::now();
+                continue;
+            }
+            if self.pool.replaced() && self.answering.load(Ordering::SeqCst) == 0 {
+                tracing::info!("the qoob3d executable was replaced, stopping for the new one");
+                self.stop();
                 continue;
             }
             let last = *self.last_request.lock().unwrap_or_else(PoisonError::into_inner);
@@ -403,9 +433,11 @@ impl Service {
     fn connection(&self, mut stream: TcpStream) {
         stream.set_read_timeout(Some(CLIENT_TIMEOUT)).ok();
         let start = Instant::now();
+        let mut answering = None;
         let reply = match http::read_request(&stream) {
             Ok(request) if self.allowed(&request) => {
                 self.touch();
+                answering = Some(Answering::begin(&self.answering));
                 let reply = self.route(&request, start);
                 self.touch();
                 reply
@@ -421,6 +453,7 @@ impl Service {
             tracing::debug!("answering a client: {e}");
         }
         drop(stream);
+        drop(answering);
         if self.stopping.load(Ordering::SeqCst) {
             // Wakes the accept loop so it sees the stop flag.
             TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).ok();

@@ -2873,3 +2873,128 @@ fn ws_pre_01_workers_run_at_a_lower_priority_than_their_service() {
         assert_eq!(nice_of(worker), nice_of(std::process::id()) + 10, "worker {worker}");
     }
 }
+
+// ===========================================================================
+// WS-PRE-07: a service never outlives its executable
+// ===========================================================================
+
+/// Puts a copy of the `qoob3d` under test at `path` the way a build or an
+/// update does: a new file under the old name, written now. The bytes are
+/// the same, so the kernel fingerprint and with it the cache keys stay.
+fn install_program(path: &std::path::Path) {
+    let new = path.with_extension("new");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("create the program folder");
+    std::fs::copy(BIN, &new).expect("copy qoob3d");
+    let file = std::fs::File::options().write(true).open(&new).expect("open the copy");
+    file.set_modified(std::time::SystemTime::now()).expect("set the modification time");
+    drop(file);
+    std::fs::rename(&new, path).expect("put the program in place");
+}
+
+/// The command that starts the service of `p` from `program`, as
+/// `QOOB3D_SERVICE_CMD` would give it, with the runtime folder of the test
+/// (`support::isolated`).
+fn service_cmd(p: &Project, program: &std::path::Path) -> Vec<String> {
+    let runtime = p.root.join("runtime");
+    let script =
+        format!("QOOB3D_RUNTIME_DIR='{}' exec '{}' \"$@\"", runtime.display(), program.display());
+    vec!["/bin/sh".to_owned(), "-c".to_owned(), script, "sh".to_owned()]
+}
+
+#[test]
+fn ws_pre_07_a_service_makes_room_when_its_executable_was_replaced() {
+    // WS-PRE-07: "A service and its workers are one build. When another
+    // file took the place of the executable, the service starts no worker
+    // from it; it stops as soon as no job and no request runs, and the next
+    // client starts the new program. The cache stays." The finding behind
+    // it (2026-12-10): after a new build of qoob3d the running service went
+    // on with workers of the new program; their cache keys carried another
+    // kernel fingerprint, so every part was `outdated` right after its
+    // build, no check ran and nothing could be saved.
+    let p = Project::new("ws-pre-07", "[workers]\ncount = 1\n");
+    p.write("parts/slow.rhai", &slow_parts_counting(15_000_000));
+    let program = p.root.join("bin/qoob3d");
+    install_program(&program);
+    let mut command = Command::new(&program);
+    support::isolated(&mut command, &p.dir).arg("serve").arg(&p.dir);
+    let mut s = Service::start_with(&p, &mut command);
+    s.wait_discovery();
+
+    // The executable is replaced while a job runs: the job ends as it
+    // would have, with the worker of the service's own build. The build
+    // request waits for the job, since the service may stop right after
+    // it; reading summary.json is no request (WS-PRE-04).
+    let all = set(&["S1", "S2", "S3", "S4"]);
+    let done = std::thread::scope(|scope| {
+        let build = scope.spawn(|| s.build(None));
+        let running = || summary(&p).is_some_and(|v| v["jobs_running"] == json!(1));
+        assert!(wait_until(Duration::from_secs(20), running), "the build never ran");
+        install_program(&program);
+        build.join().expect("the build request")
+    });
+    assert_eq!(built_cached(&done), (all.clone(), set(&[])), "{done}\nlog:\n{}", s.log());
+    let key = |part: &str| done["parts"][part]["key"].as_str().expect("key").to_owned();
+
+    // Then it stops by itself and leaves nothing behind.
+    let old = s.pid;
+    assert!(
+        service_exits(&mut s, Duration::from_secs(10)),
+        "the service outlives its executable\nlog:\n{}",
+        s.log()
+    );
+    assert!(!p.path(".qoob3d/service.json").exists(), "service.json was left behind");
+    assert!(workers_of(old).is_empty(), "workers of the stopped service still run");
+
+    // The next client starts the new program, and what was built stays.
+    let project = client::ProjectDir::open(&p.dir).expect("project");
+    client::Client::connect(&project, &service_cmd(&p, &program), START).expect("a new service");
+    let next = Service::attach(&p);
+    assert_ne!(next.pid, old, "a new service process");
+    next.wait_discovery();
+    let after = next.status();
+    assert!(states(&after).values().all(|v| v == "current"), "the cache was lost: {after}");
+    for part in ["S1", "S2", "S3", "S4"] {
+        assert_eq!(key_of(&after, part), key(part), "key of {part}");
+    }
+    assert_eq!(built_cached(&next.build(None)), (set(&[]), all));
+}
+
+#[test]
+fn ws_pre_07_a_client_starts_the_service_anew_when_it_stops_meanwhile() {
+    // WS-PRE-07 on the client's side (and WS-PRE-03): a service that is
+    // stopping still holds `service.lock` and no longer answers; a client
+    // that connects then waits for it to go and starts the next one,
+    // instead of reporting the gone service as busy. The stopping service
+    // here is this test: its pid in `service.json`, the lock held, and a
+    // port that accepts and never answers. After 1.5 s it is gone.
+    let p = Project::new("ws-pre-07-client", "[workers]\ncount = 1\n");
+    p.write("parts/normal.rhai", NORMAL);
+    let data = p.path(".qoob3d");
+    std::fs::create_dir_all(&data).expect("create .qoob3d");
+    let lock = std::fs::File::create(data.join("service.lock")).expect("create service.lock");
+    lock.lock().expect("hold service.lock");
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a port");
+    let port = silent.local_addr().expect("address").port();
+    let me = std::process::id();
+    let service_file = data.join("service.json");
+    let info = json!({"port": port, "pid": me, "token": "0".repeat(32)});
+    std::fs::write(&service_file, info.to_string()).expect("write service.json");
+    let stopping = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::remove_file(&service_file).expect("remove service.json");
+        drop(lock);
+        drop(silent);
+    });
+
+    let project = client::ProjectDir::open(&p.dir).expect("project");
+    let started = Instant::now();
+    let connected = client::Client::connect(&project, &service_cmd(&p, BIN.as_ref()), START);
+    let waited = started.elapsed();
+    stopping.join().expect("the stopping service");
+    let client = connected.unwrap_or_else(|e| panic!("no service after {waited:?}: {e:#}"));
+    assert!(waited >= Duration::from_millis(1400), "connected to a stopping service: {waited:?}");
+    let (_, pid) = service_json(&p.dir).expect("service.json of the new service");
+    assert_ne!(pid, me, "a new service process");
+    assert!(alive(pid), "the new service runs");
+    client.status().expect("the new service answers");
+}

@@ -30,7 +30,8 @@ subcommands here.
 - `src/lib.rs`: modules, `RENDER_PROJECT` (name of the subcommand MCP starts).
 - `src/client.rs`: `ProjectDir` and the minimal std::net HTTP `Client` of the service (start via
   `QOOB3D_SERVICE_CMD`; port and token from `service.json`, read again when the service does not
-  answer; `segment` percent-encodes names in paths). A service whose process is alive and holds
+  answer; `connect` starts a new service once one that was stopping is gone, WS-PRE-07;
+  `segment` percent-encodes names in paths). A service whose process is alive and holds
   `service.lock` but does not answer is never started twice: `connect` waits and fails with
   `Busy`, `error_kind` gives the envelope kind `busy` (CLI, MCP; WS-PRE-03). **Every client
   of the service goes through `client::Client`**, so it sends the token. Used by the app, the
@@ -39,7 +40,10 @@ subcommands here.
   single instance via `.qoob3d/service.lock`; **every request needs the token of this start**
   (`service.json`, header `X-Qoob3d-Token`), a local `Host` and no `Origin`, else 403 before
   routing (`Service::allowed`, AG-HD-03, ADR-0055); `http.rs` minimal server side HTTP; `jobs.rs` job
-  queue and parallel part scheduling, cache hits; `pool.rs` warm workers, time/memory/crash
+  queue and parallel part scheduling, cache hits; `pool.rs` warm workers of the service's own
+  executable only (WS-PRE-07: `Program` remembers its size and modification time, a replaced
+  file starts no worker and `Pool::replaced` makes `Service::watch_idle` stop the service
+  once no job and no request runs), time/memory/crash
   limits, replacement, recycling above `[workers] recycle_mb` (AG-PF-03); `discovery.rs`
   declaration discovery (ADR-0055): every changed part or check file goes to a worker
   (`Probe::Declare`) on a thread of its own, answers and load errors cached by file and

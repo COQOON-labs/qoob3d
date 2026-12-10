@@ -6,21 +6,72 @@
 //! pool keeps its size. A worker that is too large after its job is replaced
 //! as well (recycling, AG-PF-03). A job thread that panics while it holds a
 //! worker gives it up through [`Lease`], so the pool never shrinks (AG-HD-01).
+//!
+//! Workers are only ever started from the program the service itself runs
+//! ([`Program`], WS-PRE-07): once another file has taken its place, the pool
+//! starts no worker any more and [`Pool::replaced`] tells the service to
+//! make room for a new one.
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use qoob3d_core::project::Limits;
 
 use crate::worker::{ANSWER_MARK, Answer, ErrorKind, PartError, Request};
 
+#[cfg(test)]
+mod tests;
+
 /// Interval of the limit checks (§2.1: memory polled every 0.2 s).
 const POLL: Duration = Duration::from_millis(200);
+
+/// Why a worker cannot be started or had once the executable was replaced.
+const REPLACED: &str = "the qoob3d executable was replaced while the service ran (an update or a \
+                        new build), and a worker of another build is never started; the service \
+                        stops when its jobs have ended and the next request starts the new one: \
+                        run this again";
+
+/// The executable of the service and of its workers, as it was when the
+/// service started (WS-PRE-07). A build or an update puts a new file under
+/// the same name; a worker started from it would be another program than
+/// the service that reads its answers, with other cache keys.
+struct Program {
+    path: PathBuf,
+    /// `None`: it could not be read at the start.
+    stamp: Option<Stamp>,
+}
+
+/// Size and modification time of a file. Not its inode: cargo copies the
+/// built program into place on every run, and that copy keeps both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self { size: meta.len(), modified: meta.modified().ok()? })
+    }
+}
+
+impl Program {
+    fn at(path: PathBuf) -> Self {
+        let stamp = Stamp::of(&path);
+        Self { path, stamp }
+    }
+
+    /// The file under the name is no longer the one of the start (or gone).
+    fn replaced(&self) -> bool {
+        Stamp::of(&self.path) != self.stamp
+    }
+}
 
 struct Worker {
     child: Child,
@@ -29,13 +80,27 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(exe: &PathBuf) -> std::io::Result<Self> {
-        let mut child = Command::new(exe)
+    /// Starts a worker of `program`.
+    ///
+    /// # Errors
+    /// The process did not start, or the executable was replaced (WS-PRE-07).
+    fn spawn(program: &Program) -> std::io::Result<Self> {
+        if program.replaced() {
+            return Err(std::io::Error::other(REPLACED));
+        }
+        let mut child = Command::new(&program.path)
             .arg("worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        // Replaced between the look and the start: this child may be of
+        // either build, so it is not used.
+        if program.replaced() {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(std::io::Error::other(REPLACED));
+        }
         let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no worker stdin"))?;
         let stdout =
             child.stdout.take().ok_or_else(|| std::io::Error::other("no worker stdout"))?;
@@ -100,7 +165,7 @@ impl Drop for Lease<'_> {
 }
 
 pub(crate) struct Pool {
-    exe: PathBuf,
+    program: Program,
     idle: Mutex<Vec<Worker>>,
     available: Condvar,
     /// Live workers, idle or busy.
@@ -118,15 +183,16 @@ pub(crate) struct Pool {
 impl Pool {
     /// Starts `count` workers of the executable `exe`.
     pub(crate) fn start(exe: PathBuf, count: usize, recycle_mb: u64) -> Self {
+        let program = Program::at(exe);
         let mut idle = Vec::new();
         for _ in 0..count {
-            match Worker::spawn(&exe) {
+            match Worker::spawn(&program) {
                 Ok(w) => idle.push(w),
                 Err(e) => tracing::error!("starting a worker: {e}"),
             }
         }
         Self {
-            exe,
+            program,
             total: AtomicUsize::new(idle.len()),
             idle: Mutex::new(idle),
             available: Condvar::new(),
@@ -136,6 +202,13 @@ impl Pool {
             recycled: AtomicUsize::new(0),
             peak_mb: AtomicU64::new(0),
         }
+    }
+
+    /// Another file took the place of the executable since the start
+    /// (WS-PRE-07): no worker is started any more, and the service stops
+    /// as soon as nothing runs.
+    pub(crate) fn replaced(&self) -> bool {
+        self.program.replaced()
     }
 
     /// Workers recycled since the start, for `/status` (AG-PF-03).
@@ -236,7 +309,9 @@ impl Pool {
                 return Ok(w);
             }
             if self.total.load(Ordering::SeqCst) == 0 {
-                return Err(PartError::new(ErrorKind::Crash, "no worker process could be started"));
+                let why =
+                    if self.replaced() { REPLACED } else { "no worker process could be started" };
+                return Err(PartError::new(ErrorKind::Crash, why));
             }
             idle =
                 self.available.wait_timeout(idle, POLL).unwrap_or_else(PoisonError::into_inner).0;
@@ -255,7 +330,9 @@ impl Pool {
         let replacement = if self.closed.load(Ordering::SeqCst) {
             None
         } else {
-            Worker::spawn(&self.exe).map_err(|e| tracing::error!("replacing a worker: {e}")).ok()
+            Worker::spawn(&self.program)
+                .map_err(|e| tracing::error!("replacing a worker: {e}"))
+                .ok()
         };
         if let Some(w) = replacement {
             self.give(w);

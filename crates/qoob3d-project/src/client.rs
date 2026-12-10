@@ -218,20 +218,26 @@ impl Client {
     /// [`STATUS_TIMEOUT`]; otherwise starts `<cmd> serve <DIR>` detached and
     /// waits up to `wait` for `service.json` and a successful status (WA-OP-02).
     /// A service that runs but does not answer is waited for instead, and
-    /// is a [`Busy`] error after `wait` (WS-PRE-03).
+    /// is a [`Busy`] error after `wait` (WS-PRE-03). One that stops
+    /// meanwhile (idle, or its executable was replaced, WS-PRE-07) is
+    /// followed by a new one: it is started once the old one is gone.
     pub fn connect(project: &ProjectDir, cmd: &[String], wait: Duration) -> anyhow::Result<Self> {
         let start = Instant::now();
-        if let Some(client) = Self::probe(project) {
-            return Ok(client);
-        }
-        let running = project.running();
-        if running.is_none() {
-            start_service(project, cmd)?;
-        }
         let deadline = start + wait;
+        let mut running = None;
+        let mut started = false;
         loop {
             if let Some(client) = Self::probe(project) {
                 return Ok(client);
+            }
+            // Looked at only until a service was started: its start must
+            // never find `service.lock` taken by this look.
+            if !started {
+                running = project.running();
+                if running.is_none() {
+                    start_service(project, cmd)?;
+                    started = true;
+                }
             }
             if Instant::now() >= deadline {
                 if let Some(pid) = running.or_else(|| project.running()) {
