@@ -39,7 +39,22 @@ pub fn distance(a: &Shape, b: &Shape) -> Result<f64, KernelError> {
 /// # Errors
 /// The boolean operation failed.
 pub fn common_volume(a: &Shape, b: &Shape) -> Result<f64, KernelError> {
+    Ok(common(a, b)?.0)
+}
+
+/// A box `(min, max)` in mm.
+pub type Bounds = ([f64; 3], [f64; 3]);
+
+/// What both shapes share: its volume in mm³ (0 if they are disjoint or
+/// only touch) and, if there is any, the box around it.
+///
+/// # Errors
+/// The boolean operation failed.
+pub fn common(a: &Shape, b: &Shape) -> Result<(f64, Option<Bounds>), KernelError> {
     let common = occt::shape(ffi::qoob3d_boolean(a.get(), b.get(), COMMON, 0.0, true))?;
     let volume = occ(ffi::qoob3d_volume(common.get(), VOLUME_RELATIVE_ERROR))?;
-    Ok(if volume.is_finite() { volume.max(0.0) } else { 0.0 })
+    if !(volume.is_finite() && volume > 0.0) {
+        return Ok((0.0, None));
+    }
+    Ok((volume, Shape::new(common).bounds().ok()))
 }

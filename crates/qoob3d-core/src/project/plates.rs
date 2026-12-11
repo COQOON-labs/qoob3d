@@ -5,40 +5,52 @@
 use super::pose::ARRANGE_GAP_MM;
 
 /// The colour names scripts may use instead of `#RRGGBB`: the sixteen basic
-/// web colours, `orange` and `grey`.
-pub const COLOR_NAMES: &[(&str, [u8; 3])] = &[
-    ("black", [0x00, 0x00, 0x00]),
-    ("silver", [0xC0, 0xC0, 0xC0]),
-    ("gray", [0x80, 0x80, 0x80]),
-    ("grey", [0x80, 0x80, 0x80]),
-    ("white", [0xFF, 0xFF, 0xFF]),
-    ("maroon", [0x80, 0x00, 0x00]),
-    ("red", [0xFF, 0x00, 0x00]),
-    ("orange", [0xFF, 0xA5, 0x00]),
-    ("purple", [0x80, 0x00, 0x80]),
-    ("fuchsia", [0xFF, 0x00, 0xFF]),
-    ("green", [0x00, 0x80, 0x00]),
-    ("lime", [0x00, 0xFF, 0x00]),
-    ("olive", [0x80, 0x80, 0x00]),
-    ("yellow", [0xFF, 0xFF, 0x00]),
-    ("navy", [0x00, 0x00, 0x80]),
-    ("blue", [0x00, 0x00, 0xFF]),
-    ("teal", [0x00, 0x80, 0x80]),
-    ("aqua", [0x00, 0xFF, 0xFF]),
+/// web colours, `orange` and `grey`, each with its opacity (255: opaque),
+/// and `clear`, glass without a colour of its own.
+pub const COLOR_NAMES: &[(&str, [u8; 4])] = &[
+    ("black", [0x00, 0x00, 0x00, 0xFF]),
+    ("silver", [0xC0, 0xC0, 0xC0, 0xFF]),
+    ("gray", [0x80, 0x80, 0x80, 0xFF]),
+    ("grey", [0x80, 0x80, 0x80, 0xFF]),
+    ("white", [0xFF, 0xFF, 0xFF, 0xFF]),
+    ("maroon", [0x80, 0x00, 0x00, 0xFF]),
+    ("red", [0xFF, 0x00, 0x00, 0xFF]),
+    ("orange", [0xFF, 0xA5, 0x00, 0xFF]),
+    ("purple", [0x80, 0x00, 0x80, 0xFF]),
+    ("fuchsia", [0xFF, 0x00, 0xFF, 0xFF]),
+    ("green", [0x00, 0x80, 0x00, 0xFF]),
+    ("lime", [0x00, 0xFF, 0x00, 0xFF]),
+    ("olive", [0x80, 0x80, 0x00, 0xFF]),
+    ("yellow", [0xFF, 0xFF, 0x00, 0xFF]),
+    ("navy", [0x00, 0x00, 0x80, 0xFF]),
+    ("blue", [0x00, 0x00, 0xFF, 0xFF]),
+    ("teal", [0x00, 0x80, 0x80, 0xFF]),
+    ("aqua", [0x00, 0xFF, 0xFF, 0xFF]),
+    ("clear", [0xFF, 0xFF, 0xFF, 0x40]),
 ];
 
-/// `#RRGGBB` or one of [`COLOR_NAMES`] (any case) as bytes; `None` for
-/// anything else.
-pub fn parse_color(text: &str) -> Option<[u8; 3]> {
-    if let Some((_, rgb)) = COLOR_NAMES.iter().find(|(name, _)| name.eq_ignore_ascii_case(text)) {
-        return Some(*rgb);
+/// `#RRGGBB`, `#RRGGBBAA` or one of [`COLOR_NAMES`] (any case) as sRGB
+/// bytes and the opacity (255: opaque; less: a translucent material,
+/// AG-PJ-10); `None` for anything else.
+pub fn parse_color(text: &str) -> Option<[u8; 4]> {
+    if let Some((_, rgba)) = COLOR_NAMES.iter().find(|(name, _)| name.eq_ignore_ascii_case(text)) {
+        return Some(*rgba);
     }
     let hex = text.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-    Some([byte(0)?, byte(2)?, byte(4)?])
+    let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?, if hex.len() == 8 { byte(6)? } else { 0xFF }])
+}
+
+/// How a colour is spelt: `#RRGGBB`, and `#RRGGBBAA` if it is translucent.
+pub fn color_text([r, g, b, a]: [u8; 4]) -> String {
+    if a == 0xFF {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    }
 }
 
 /// Where one footprint of a kit lies.
@@ -74,10 +86,14 @@ struct Plate {
 /// the order in which the groups first appear. Within a group the deepest
 /// footprints are placed first, in rows from the front left corner.
 /// `corner` (width, depth) is a zone at the front left corner that stays
-/// empty, as printers have it for purging; `[0, 0]` for none.
+/// empty, as printers have it for purging; `[0, 0]` for none. A footprint
+/// marked in `alone` has a plate for itself, centred: an object turned to
+/// lie on the bed (AG-SV-11), whose box may cover the corner zone its
+/// outline stays clear of.
 pub fn plates(
     sizes: &[[f32; 2]],
     groups: &[usize],
+    alone: &[bool],
     bed: [f32; 2],
     corner: [f32; 2],
 ) -> Vec<Placement> {
@@ -99,6 +115,12 @@ pub fn plates(
     let mut placed = vec![Placement { plate: 0, centre: [0.0; 2], fits: true }; sizes.len()];
     for i in order {
         let [w, d] = sizes[i];
+        if alone.get(i).copied().unwrap_or(false) {
+            plates.push(Plate { group: groups[i], shelves: Vec::new(), full: true });
+            let centre = [bed[0] / 2.0, bed[1] / 2.0];
+            placed[i] = Placement { plate: plates.len() - 1, centre, fits: true };
+            continue;
+        }
         let spot = plates
             .iter_mut()
             .enumerate()

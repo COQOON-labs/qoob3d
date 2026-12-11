@@ -2238,7 +2238,8 @@ fn ag_sv_10_plates_follow_the_bed_of_the_printer() {
     p.write(
         "parts/plates.rhai",
         "part(\"Plate\", #{ color: \"#808080\", pose: #{ count: 4 } }, |deps| box(150, 100, 2));\n\
-         part(\"Beam\", #{ color: \"#808080\" }, |deps| box(300, 10, 10));\n",
+         part(\"Beam\", #{ color: \"#808080\" }, |deps| box(300, 10, 10));\n\
+         part(\"Mast\", #{ color: \"#808080\" }, |deps| box(400, 10, 10));\n",
     );
     let s = Service::start(&p);
     let export = |printer: &str, parts: Value| {
@@ -2251,11 +2252,71 @@ fn ag_sv_10_plates_follow_the_bed_of_the_printer() {
     let mini = export("bambu-lab-a1-mini", json!(["Plate"]));
     assert_eq!(mini["bed"], json!([180.0, 180.0]), "{mini}");
     assert_eq!(mini["plates"].as_array().map(Vec::len), Some(4), "one per plate: {mini}");
-    // A part larger than the bed is written, alone on its plate, and reported.
-    let long = export("bambu-lab-p1s", json!(["Beam"]));
+    // A part longer than the bed's diagonal fits at no turn (AG-SV-11): it is
+    // written as posed, alone on its plate, and reported.
+    let long = export("bambu-lab-p1s", json!(["Mast"]));
     assert_eq!(long["objects"][0]["fits"], json!(false), "{long}");
+    assert!(long["objects"][0]["turned_deg"].is_null(), "{long}");
     let warning = long["warnings"][0].as_str().unwrap_or_default();
-    assert!(warning.contains("Beam (300 x 10 mm) is larger than the bed"), "{long}");
+    assert!(warning.contains("Mast (400 x 10 mm) is larger than the bed"), "{long}");
+    assert!(warning.contains("fits at no turn"), "{long}");
+}
+
+#[test]
+fn ag_sv_11_export_turns_what_is_longer_than_the_bed() {
+    let p = Project::new("turn-to-fit", "");
+    // 300 mm on a 256 mm bed: too long along x and y, but the diagonal of
+    // the bed is 362 mm. The plate fits as it is.
+    p.write(
+        "parts/long.rhai",
+        "part(\"Beam\", #{ color: \"#808080\" }, |deps| box(300, 10, 10));\n\
+         part(\"Plate\", #{ color: \"#808080\" }, |deps| box(150, 100, 2));\n",
+    );
+    let s = Service::start(&p);
+    // By symmetry a thin beam has the most room on a diagonal of a square:
+    // its footprint is then (300 + 10) / √2 = 219.2 mm in x and in y.
+    let diagonal = (300.0 + 10.0) / std::f64::consts::SQRT_2;
+    let on_a_diagonal = |object: &Value, what: &str| {
+        let deg = object["turned_deg"].as_f64().unwrap_or(f64::NAN);
+        assert!(deg == 45.0 || deg == 135.0, "{what}: turned by {deg}: {object}");
+    };
+
+    // A slicer project: the beam is turned, alone on its plate, and fits.
+    let body = json!({"parts": ["Beam", "Plate"], "format": "3mf", "project": "p"});
+    let v = s.post("/export", &body).ok()["details"][0].clone();
+    let objects = v["objects"].as_array().expect("objects");
+    let named = |name: &str| {
+        objects.iter().find(|o| o["object"] == json!(name)).unwrap_or_else(|| panic!("{name}: {v}"))
+    };
+    let (beam, plate) = (named("Beam"), named("Plate"));
+    on_a_diagonal(beam, "the beam of the slicer project");
+    assert_eq!(beam["fits"], json!(true), "{v}");
+    for k in 0..2 {
+        let size = beam["size"][k].as_f64().unwrap_or(f64::NAN);
+        assert_rel_f64(size, diagonal, 1e-4, "footprint of the turned beam");
+    }
+    assert!(plate["turned_deg"].is_null(), "what fits is not turned: {v}");
+    assert_ne!(beam["plate"], plate["plate"], "a turned object has its plate for itself: {v}");
+    assert_eq!(v["warnings"].as_array().map(Vec::len), Some(0), "nothing to warn about: {v}");
+
+    // A kit: the same turn, and the file holds the turned beam.
+    let body = json!({"parts": ["Beam"], "format": "stl", "kit": "kit", "bed_mm": 256});
+    let v = s.post("/export", &body).ok();
+    let kit = &v["details"][0];
+    on_a_diagonal(&kit["objects"][0], "the beam of the kit");
+    assert_eq!(kit["fits_one_bed"], json!(true), "{v}");
+    let (vol, lo, hi) = stl_volume_bbox(&std::fs::read(p.path("out/kit.stl")).expect("kit.stl"));
+    assert_rel_f64(vol, 30_000.0, 1e-5, "the beam keeps its volume when it turns");
+    for k in 0..2 {
+        assert_rel_f64(hi[k] - lo[k], diagonal, 1e-4, "extent of the beam in the kit file");
+    }
+    assert!(lo[2].abs() < 1e-4 && (hi[2] - 10.0).abs() < 1e-4, "still on the bed: {lo:?} {hi:?}");
+
+    // A single part has no bed: it is written as posed.
+    let v = s.post("/export", &json!({"parts": ["Beam"], "format": "stl"})).ok();
+    assert!(v["details"][0]["turned_deg"].is_null(), "{v}");
+    let (_, lo, hi) = stl_volume_bbox(&std::fs::read(p.path("out/Beam.stl")).expect("Beam.stl"));
+    assert_rel_f64(hi[0] - lo[0], 300.0, 1e-5, "a single part is not turned");
 }
 
 /// Where Bambu Studio is installed (`QOOB3D_BAMBU_STUDIO` or the macOS app):
@@ -2318,9 +2379,11 @@ fn ag_sv_10_bambu_studio_keeps_the_plates_and_slices_the_filaments() {
             "{}: Bambu Studio has no printer preset {printer:?}",
             presets.id
         );
-        for (kind, name) in
-            [("process", presets.process_name()), ("filament", presets.filament_name())]
-        {
+        for (kind, name) in [
+            ("process", presets.process_name()),
+            ("filament", presets.filament_name()),
+            ("filament", presets.translucent_name()),
+        ] {
             let file = profiles.join(kind).join(format!("{name}.json"));
             assert!(file.exists(), "{}: Bambu Studio has no {kind} preset {name:?}", presets.id);
             let compatible = flat_preset(&profiles, kind, &name)["compatible_printers"].clone();
@@ -2402,6 +2465,123 @@ fn ag_sv_10_bambu_studio_keeps_the_plates_and_slices_the_filaments() {
         let expected = if multicolor { vec![1, 3] } else { vec![1, 1, 3] };
         assert_eq!(per_plate, expected, "{name}: objects per plate:\n{kept}");
     }
+}
+
+// ===========================================================================
+// AG-PJ-10, AG-SV-13: translucent parts
+// ===========================================================================
+
+/// Walls with a window of smoked glass that prints inside them, and a lamp
+/// in the same colour, opaque.
+const BRIDGE: &str = "\
+part(\"Walls\", #{ color: \"#F4F4F4\" }, |deps| cut(box(40, 20, 20), [box(2, 12, 8).move(-1, 4, 6)]));\n\
+part(\"Glass\", #{ color: \"#303a4280\", print_with: \"Walls\" }, |deps| box(2, 12, 8).move(-1, 4, 6));\n\
+part(\"Lamp\", #{ color: \"#303A42\" }, |deps| box(4, 4, 10).move(50, 0, 0));\n";
+
+#[test]
+fn ag_sv_13_a_translucent_colour_is_a_filament_of_its_own() {
+    let p = Project::new("slicer-translucent", "");
+    p.write("parts/bridge.rhai", BRIDGE);
+    let s = Service::start(&p);
+    let all = json!(["Walls", "Glass", "Lamp"]);
+    let r = s.post("/export", &json!({"parts": all, "format": "3mf", "project": "bridge"}));
+    let v = r.ok();
+    let d = &v["details"][0];
+    let filaments = d["filaments"].as_array().expect("filaments");
+    let of = |key: &str| filaments.iter().map(|f| f[key].clone()).collect::<Vec<_>>();
+    // The same colour, opaque and translucent, is two filaments.
+    assert_eq!(of("color"), [json!("#F4F4F4"), json!("#303A4280"), json!("#303A42")], "{v}");
+    assert_eq!(of("translucent"), [json!(false), json!(true), json!(false)], "{v}");
+    assert_eq!(
+        of("preset"),
+        [
+            json!("Bambu PLA Basic @BBL P1S 0.4 nozzle"),
+            json!("Bambu PLA Translucent @BBL X1C"),
+            json!("Bambu PLA Basic @BBL P1S 0.4 nozzle")
+        ],
+        "{v}"
+    );
+    assert_eq!(d["plates"].as_array().map(Vec::len), Some(3), "a plate per filament: {v}");
+    // The material is a guess: the export says so, once.
+    let warnings = d["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{v}");
+    let warning = warnings[0].as_str().unwrap_or_default();
+    for word in ["filament 2 (#303A4280)", "Bambu PLA Translucent @BBL X1C", "slicer"] {
+        assert!(warning.contains(word), "{word} in {warning}");
+    }
+
+    // The status reports the colour with its opacity.
+    let st = s.status();
+    let glass = st["parts"].as_array().expect("parts").iter().find(|q| q["name"] == "Glass");
+    assert_eq!(glass.expect("Glass")["color"], json!("#303A4280"), "{st}");
+
+    // The file names both for the slicer; another printer has its own preset.
+    let settings: Value = serde_json::from_str(&unzipped(
+        &p.path("out/bridge.3mf"),
+        "Metadata/project_settings.config",
+    ))
+    .expect("JSON");
+    assert_eq!(settings["filament_colour"], json!(["#F4F4F4", "#303A4280", "#303A42"]));
+    assert_eq!(settings["filament_settings_id"][1], json!("Bambu PLA Translucent @BBL X1C"));
+    let body = json!({"parts": all, "format": "3mf", "project": "a1", "printer": "bambu-lab-a1"});
+    let r = s.post("/export", &body);
+    let preset = &r.ok()["details"][0]["filaments"][1]["preset"];
+    assert_eq!(preset, &json!("Bambu PLA Translucent @BBL A1"));
+}
+
+/// The independent verifier (ADR-0013): Bambu Studio loads the project
+/// with its translucent filament and slices the window in it. Skipped
+/// where it is not installed.
+#[test]
+fn ag_sv_13_bambu_studio_slices_the_translucent_filament() {
+    use qoob3d_core::export::bambu::PRESETS;
+    let Some((program, profiles)) = bambu_studio() else {
+        eprintln!("Bambu Studio not found: the project is not loaded in a slicer");
+        return;
+    };
+    let p = Project::new("slicer-translucent-bambu", "");
+    p.write("parts/bridge.rhai", BRIDGE);
+    let s = Service::start(&p);
+    let body = json!({"parts": ["Walls", "Glass", "Lamp"], "format": "3mf", "project": "bridge",
+        "multicolor": true});
+    s.post("/export", &body).ok();
+    let p1s = PRESETS.iter().find(|q| q.id == "bambu-lab-p1s").expect("the P1S");
+    let preset = |kind: &str, name: String, file: &str| {
+        let file = p.path(&format!("out/{file}.json"));
+        let preset = Value::Object(flat_preset(&profiles, kind, &name));
+        std::fs::write(&file, preset.to_string()).expect("write the preset");
+        file.display().to_string()
+    };
+    let machine = preset("machine", p1s.printer_name(), "machine");
+    let process = preset("process", p1s.process_name(), "process");
+    let basic = preset("filament", p1s.filament_name(), "basic");
+    let translucent = preset("filament", p1s.translucent_name(), "translucent");
+    let sliced = p.path("out/bridge-sliced.3mf");
+    let run = Command::new(&program)
+        .args(["--debug", "1", "--load-settings"])
+        .arg(format!("{machine};{process}"))
+        .arg("--load-filaments")
+        .arg(format!("{basic};{translucent};{basic}"))
+        .args(["--slice", "0", "--export-3mf"])
+        .arg(&sliced)
+        .arg(p.path("out/bridge.3mf"))
+        .output()
+        .expect("run Bambu Studio");
+    assert!(
+        run.status.success(),
+        "Bambu Studio refused the project:\n{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // The walls' plate used both filaments, the glass in its colour.
+    let info = unzipped(&sliced, "Metadata/slice_info.config");
+    let first = info.split("<plate>").nth(1).expect("a plate");
+    assert_eq!(first.matches("<filament id=\"").count(), 2, "{info}");
+    assert!(info.contains("color=\"#303A4280\""), "the glass in\n{info}");
+    let kept: Value =
+        serde_json::from_str(&unzipped(&sliced, "Metadata/project_settings.config")).expect("JSON");
+    assert_eq!(kept["filament_colour"], json!(["#F4F4F4", "#303A4280", "#303A42"]), "{kept}");
+    assert_eq!(kept["filament_settings_id"][1], json!(p1s.translucent_name()), "{kept}");
 }
 
 #[test]

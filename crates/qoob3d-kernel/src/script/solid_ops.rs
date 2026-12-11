@@ -4,11 +4,14 @@
 //! and the operations that came up building a printed kit from such a body:
 //! `fill_voids`, `offset`, `split`, `on_bed` and the height map `heights`.
 
+use qoob3d_core::mesh::Aabb;
+use qoob3d_core::mesh::thickness::{Measure, ThinWalls, WORST_PLACES};
 use rhai::{Array, Dynamic, Engine, Map};
 
 use super::Shape;
 use super::api::{
-    BoolOptions, COMMON, Expect, Rr, boolean, finite, made, occt, plausible, positive, runtime,
+    BoolOptions, COMMON, Expect, Rr, boolean, finite, made, non_negative, occt, options, plausible,
+    positive, runtime,
 };
 use crate::occt::ffi;
 use crate::occt::occ;
@@ -145,6 +148,7 @@ fn heights(s: &Shape, from: &Dynamic, to: &Dynamic, step: f64) -> Rr<Array> {
 /// `mesh_report(s)` (AG-SC-34): what a slicer will find in the exported
 /// mesh of `s`, tessellated like the project's parts. Lets a check demand
 /// what the gate otherwise only warns about (finding 3.6).
+/// `thin_walls` is registered with it: it measures the same mesh.
 pub(super) fn register_mesh_report(engine: &mut Engine, mesh: qoob3d_core::project::Mesh) {
     engine.register_fn("mesh_report", move |s: Shape| -> Rr<Map> {
         let tessellated =
@@ -160,6 +164,61 @@ pub(super) fn register_mesh_report(engine: &mut Engine, mesh: qoob3d_core::proje
         m.insert("volume".into(), Dynamic::from_float(report.volume_mm3));
         Ok(m)
     });
+    // `thin_walls(s, min_mm)` (AG-SC-39): where a wall of `s` is thinner
+    // than a printer can lay down, measured on the same mesh.
+    engine.register_fn("thin_walls", move |s: Shape, min_mm: Dynamic| -> Rr<Map> {
+        let min_mm = positive(&min_mm, "thin_walls: min_mm")?;
+        let tessellated =
+            occt("thin_walls", s.mesh_with_angle(mesh.deflection_mm, mesh.angle_deg))?;
+        Ok(thin_walls(&tessellated.faces.thin_walls(min_mm)))
+    });
+    // `thin_walls(s, min_mm, #{ edge: mm })` (AG-SC-40): the same without
+    // the strip of `edge` mm beside every sharp edge, which is thin by this
+    // measure whatever the design.
+    engine.register_fn("thin_walls", move |s: Shape, min_mm: Dynamic, o: Map| -> Rr<Map> {
+        let min_mm = positive(&min_mm, "thin_walls: min_mm")?;
+        let o = options(&o, "thin_walls", &["edge"])?;
+        let edge_mm = match o.get("edge") {
+            Some(v) => non_negative(v, "thin_walls: edge")?,
+            None => 0.0,
+        };
+        let tessellated =
+            occt("thin_walls", s.mesh_with_angle(mesh.deflection_mm, mesh.angle_deg))?;
+        Ok(thin_walls(&tessellated.faces.thin_walls_with(min_mm, Measure { edge_mm })))
+    });
+}
+
+/// The answer of `thin_walls`: `#{area, thinnest, at, bbox, worst}`;
+/// `thinnest` and `at` are `()` for a shape without a wall, `bbox` without
+/// a thin one. `worst` are the thin places that belong together, thinnest
+/// first, at most `WORST_PLACES` (AG-SC-40).
+fn thin_walls(thin: &ThinWalls) -> Map {
+    // The mesh is f32: digits below a tenth of a micrometre are noise.
+    let mm = |v: f64| Dynamic::from_float((v * 1e4).round() / 1e4);
+    let point = |p: [f64; 3]| Dynamic::from_array(p.into_iter().map(mm).collect());
+    let boxed = |b: &Aabb| {
+        let (min, max) = (b.min.map(f64::from), b.max.map(f64::from));
+        let mut bbox = Map::new();
+        bbox.insert("min".into(), point(min));
+        bbox.insert("max".into(), point(max));
+        bbox.insert("size".into(), point(std::array::from_fn(|k| max[k] - min[k])));
+        Dynamic::from_map(bbox)
+    };
+    let mut m = Map::new();
+    m.insert("area".into(), mm(thin.area_mm2));
+    m.insert("thinnest".into(), thin.thinnest.map_or(Dynamic::UNIT, |(wall, _)| mm(wall)));
+    m.insert("at".into(), thin.thinnest.map_or(Dynamic::UNIT, |(_, at)| point(at)));
+    m.insert("bbox".into(), thin.bounds.as_ref().map_or(Dynamic::UNIT, boxed));
+    let worst = thin.places.iter().take(WORST_PLACES).map(|place| {
+        let mut w = Map::new();
+        w.insert("thickness".into(), mm(place.thinnest.0));
+        w.insert("at".into(), point(place.thinnest.1));
+        w.insert("area".into(), mm(place.area_mm2));
+        w.insert("bbox".into(), boxed(&place.bounds));
+        Dynamic::from_map(w)
+    });
+    m.insert("worst".into(), Dynamic::from_array(worst.collect()));
+    m
 }
 
 pub(super) fn register(engine: &mut Engine) {

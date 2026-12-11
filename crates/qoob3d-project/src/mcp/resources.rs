@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use super::{INVALID_PARAMS, RpcError};
 
-pub(super) const GUIDE: &str = include_str!("guide.md");
+const GUIDE: &str = include_str!("guide.md");
+/// What a workspace server says before the guide (AG-MC-13).
+const WORKSPACE: &str = include_str!("workspace.md");
 const SCRIPT_API: &str = include_str!("../../../../docs/script-api.md");
 /// `(name, script)` of the examples, run by `qoob3d-kernel/tests/script_examples.rs`.
 const EXAMPLES: [(&str, &str); 4] = [
@@ -23,6 +25,12 @@ const GUIDE_URI: &str = "qoob3d://guide";
 const EXAMPLE_URI: &str = "qoob3d://examples/";
 /// JSON-RPC code of MCP for a resource that does not exist.
 const RESOURCE_NOT_FOUND: i64 = -32002;
+
+/// The workflow guide; of a workspace server after the section on its
+/// projects.
+pub(super) fn guide(workspace: bool) -> String {
+    if workspace { format!("{WORKSPACE}{GUIDE}") } else { GUIDE.to_owned() }
+}
 
 /// The reference split at its headings; code blocks stay with their section.
 fn sections() -> Vec<String> {
@@ -70,8 +78,8 @@ pub(super) fn list() -> Value {
     json!({"resources": resources})
 }
 
-/// `resources/read`.
-pub(super) fn read(params: &Value) -> Result<Value, RpcError> {
+/// `resources/read`; `guide` is the guide of this server.
+pub(super) fn read(params: &Value, guide: &str) -> Result<Value, RpcError> {
     let uri =
         params["uri"].as_str().ok_or((INVALID_PARAMS, "resources/read needs a uri".into()))?;
     let example = uri
@@ -80,7 +88,7 @@ pub(super) fn read(params: &Value) -> Result<Value, RpcError> {
         .map(|(_, script)| ("text/plain", *script));
     let (mime, text) = match uri {
         REFERENCE_URI => ("text/markdown", SCRIPT_API),
-        GUIDE_URI => ("text/markdown", GUIDE),
+        GUIDE_URI => ("text/markdown", guide),
         _ => example.ok_or((RESOURCE_NOT_FOUND, format!("unknown resource {uri}")))?,
     };
     Ok(json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}))

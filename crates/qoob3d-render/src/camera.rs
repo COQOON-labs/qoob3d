@@ -110,6 +110,39 @@ impl Default for Camera {
 }
 
 impl Camera {
+    /// A perspective camera at `eye` that looks at `target` with the
+    /// vertical field of view `fov_y` (radians), world +Z up in the image
+    /// and then rolled by `roll` (radians) clockwise about its viewing
+    /// direction, as seen from behind it: the camera of a photo (AG-MC-17).
+    /// `None` if `eye` and `target` are the same point.
+    pub fn looking(eye: Vec3, target: Vec3, roll: f32, fov_y: f32) -> Option<Self> {
+        let distance = (eye - target).length();
+        if !distance.is_finite() || distance < MIN_DISTANCE {
+            return None;
+        }
+        // Local z points backwards: a clockwise roll about the viewing
+        // direction is a negative turn about it.
+        let rotation = Self::rotation_looking_from(eye - target) * Quat::from_rotation_z(-roll);
+        Some(Self {
+            target,
+            distance,
+            rotation: rotation.normalize(),
+            fov_y,
+            projection: Projection::Perspective,
+        })
+    }
+
+    /// The same view with `target` moved along the viewing direction to the
+    /// depth `depth` in front of the eye: near plane, grid and edge offsets
+    /// follow the distance to what is looked at, not to an arbitrary point.
+    #[must_use]
+    pub fn focused_at(mut self, depth: f32) -> Self {
+        let (eye, forward) = (self.eye(), self.forward());
+        self.distance = depth.clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.target = eye + forward * self.distance;
+        self
+    }
+
     /// Orients the camera so it looks at `target` from direction `dir`,
     /// keeping world +Z pointing up on screen (top/bottom views: +Y/-Y up).
     pub fn look_from(&mut self, dir: Vec3) {

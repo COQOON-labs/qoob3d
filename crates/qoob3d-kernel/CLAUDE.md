@@ -30,13 +30,20 @@ shapes on the thread that called `script::run`; the app runs scripts in worker p
   `profile.rs` profiles, profile algebra (AG-PF-02), `rounded_rect`, `rotate`, `offset`,
   `area`, `section`, extrude/revolve/loft, pipe; `select.rs` edge/face selectors incl.
   `in_box`/`near`/`length`/`area`, fillet, chamfer, shell; `project.rs` `part()`/`value()` (part
-  options `depends`, `pose` with at most 1000 copies, `color`, `print_with`; AG-PJ-06/07) with
+  options `depends`, `pose` with at most 1000 copies, `color` (with an opacity as
+  `#RRGGBBAA`, AG-PJ-10), `print_with`; AG-PJ-06/07;
+  `visible`/`hidden`, the faces that are seen, `faces()`, AG-PJ-09; `kit`, a kit name or a
+  list of them, AG-KT-01;
+  `mirror` declares a second part that depends on the first and is its mirror image, built
+  in `PartMode::One` from the original's BREP without running the closure and in the kits of
+  the original, AG-PJ-08) with
   `PartMode` (all, declare without the CAD API, one part from dependency BREPs); `check.rs`
   `check()`/`expect…` (incl. `expect_eq`) and `part(name)`; `limits.rs` the size limits of
   declaration discovery (AG-HD-02: runs in doubling stages that measure the variables, then a search for
   the statement that crossed a limit) (AG-CK-01/02, `RunOptions::check`, results in
   `RunOutput::checks`; closures run only in `PartMode::All`); `measure.rs` area, center,
-  distance, common volume for callers in Rust; BREP
+  distance, common volume and the box of the common part (`common`, for `/overlaps`) for
+  callers in Rust; BREP
   read/write and `Shape::mesh` for the cache; `polyhedron.rs` the topology for `import_mesh`
   (AG-SC-23): open/non-manifold edges counted and refused, one shell per edge-connected group;
   positive shells are solids, a negative shell is a cavity of the smallest positive shell that
@@ -48,7 +55,12 @@ shapes on the thread that called `script::run`; the app runs scripts in worker p
   transfer table, AG-SC-29; one read per file and run), `step_names`, `import_mesh`; both
   record what they read in `RunOutput::files_read` (AG-SC-24). `solid_ops.rs` `defects`,
   `heal`, `fill_voids`, `offset(s, d)`, `split`, `on_bed`, `heights`, `mesh_report`
-  (AG-SC-26…34). `text.rs` `text` (AG-SC-38): options, the font file (confined and recorded
+  (AG-SC-26…34), `thin_walls` (AG-SC-39: `TriMesh::thin_walls` of `qoob3d-core` on the mesh
+  of the project's `[mesh]` settings, numbers rounded to 0.1 µm; with `#{ edge }` and the
+  `worst` places, AG-SC-40). `printing.rs` `print_report` (AG-SC-41): the print surfaces of
+  `qoob3d-core` on that mesh for a shape as it stands, or for a part by name in the pose and
+  with the faces it declares (`check::Parts::declared`, from `CheckOptions::declared`, which
+  the service fills for checks and `/run`). `text.rs` `text` (AG-SC-38): options, the font file (confined and recorded
   like an import, read once per run), then `profile::regions` turns the polygons of
   `qoob3d_core::font` into faces: holes through the `punch` path of the profile cut (no
   boolean), one planar union only when the font module reports ink that overlaps.

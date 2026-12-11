@@ -192,6 +192,7 @@ impl Viewport {
             bed: Some(&bed),
             show_build_volume: settings.show_build_volume,
             pixels_per_point: ppp,
+            ..SceneOptions::new(None)
         };
         let (view, recreated) =
             self.renderer.render(&rs.device, &rs.queue, size_px, &camera, &options);

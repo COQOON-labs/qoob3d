@@ -1,7 +1,7 @@
 //! QOOB3D – parametric CAD for FDM printing.
 
 use clap::Parser as _;
-use qoob3d_app::{app, cli, project_render, service_cli, smoke};
+use qoob3d_app::{app, bundle, cli, project_render, service_cli, smoke};
 use qoob3d_project::{client, init, mcp, service, worker};
 
 fn main() -> anyhow::Result<()> {
@@ -20,28 +20,16 @@ fn main() -> anyhow::Result<()> {
         Some(cli::Command::Worker) => return worker::run(),
         Some(cli::Command::Bench { dir }) => std::process::exit(service::bench(dir)),
         Some(cli::Command::Init { dir }) => return init::run(dir),
-        Some(cli::Command::RenderProject {
-            dir,
-            out,
-            view,
-            views,
-            size,
-            parts,
-            source,
-            region,
-        }) => {
-            let one = [*view];
-            let views = if views.is_empty() { &one[..] } else { views };
-            let views: Vec<_> = views.iter().map(|v| (*v).into()).collect();
-            let what = match source {
-                Some(file) => project_render::Scene::Script(file.clone()),
-                None => project_render::Scene::Parts(parts.clone()),
-            };
-            let frame = region
-                .map(|r| qoob3d_core::Aabb { min: [r[0], r[1], r[2]], max: [r[3], r[4], r[5]] });
-            return project_render::run(dir, out, &views, *size, &what, frame);
+        Some(cli::Command::Bundle { dir, link }) => return bundle::run(dir, *link),
+        Some(cli::Command::RenderProject(args)) => {
+            return project_render::run(&args.dir, &args.out, &args.scene(), &args.picture());
         }
-        Some(cli::Command::Mcp { dir }) => return mcp::run(dir.as_deref()),
+        Some(cli::Command::Mcp { dir, root }) => {
+            return match root {
+                Some(root) => mcp::run_workspace(root),
+                None => mcp::run(dir.as_deref()),
+            };
+        }
         Some(cli::Command::Project(command)) => std::process::exit(service_cli::run(command)),
         None => {}
     }
@@ -65,6 +53,7 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("QOOB3D")
+            .with_icon(bundle::icon()?)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([800.0, 500.0]),
         renderer: eframe::Renderer::Wgpu,

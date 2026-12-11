@@ -63,6 +63,28 @@ solids the script API can cut, measure and ray-cast, not display-only meshes.
 - **Watertight means the exported form** (`TriMesh::export_report`): the build flag, the
   export details and `mesh_report` analyse the welded mesh. Counting triangles the export
   drops anyway flagged closed exports as open.
+- **Too long for the bed means turned, not only reported** (AG-SV-11): a kit and a slicer
+  project turn an object about Z when its footprint is larger than the bed
+  (`turn_to_fit` in `qoob3d-core`: whole degrees, tried on the convex hull of the outline,
+  the turn with the most room to the bed's edges wins, clear of the printer's exclusion
+  zone). A 300 mm hull on a 256 mm bed lies on the diagonal; the agent no longer has to
+  compute a pose for the one printer the human happens to use. Only what does not fit is
+  turned, so a pose the script chose stays; a turned object gets a plate for itself, because
+  its bounding box says nothing about the room it leaves. The turn is baked into the mesh
+  and reported as `turned_deg`.
+- **Wall thickness is measured on the exported mesh** (AG-SC-39, `TriMesh::thin_walls`): a
+  ray from four points of every triangle along the inward normal to where it leaves the
+  body, through a bounding volume hierarchy. It is what the slicer gets, needs no OCCT (so
+  the script function, the render and later the app share it) and costs milliseconds per
+  part. It is a sample: a thin place between the points of a large flat triangle is
+  missed, and at a sharp edge the measure goes to zero, which is true for the printer too.
+- **Sharp edges can be left out of that measure** (AG-SC-40): on a hull with chamfers every
+  edge was a finding, and the agent kept an exception list. The option `edge` skips a point
+  when the line where its surface and the surface behind it would meet is closer than that
+  many mm (`wall · cos α < edge · sin α`): a rule of the two surfaces at that point, so it
+  needs no edge detection and never hides a wall with parallel faces, however thin. The
+  thin triangles are grouped into places (connected through a corner or through the wall),
+  so an answer names the five worst places of a part instead of one box around all of them.
 
 ### Colours and slicer projects (AG-PJ-07, AG-SV-10)
 
@@ -73,6 +95,16 @@ the parts over plates and assign filaments by hand. Decided 2026-11-26:
   reported by `/status`, drawn by the app and `render` (a tint per vertex run of the merged
   mesh, `ShapeMesh::tints`; not part of the mesh file), and one filament per distinct colour in
   a project. `print_with: "Host"` names the part it prints with as one multi-colour object.
+- **Translucency is the opacity of that colour** (AG-PJ-10, AG-SV-13, decided 2026-12-10):
+  `color: "#RRGGBBAA"`, stored with eight digits only when it is not opaque. One value
+  travels through `/status`, the pictures and the project, and it is the form in which Bambu
+  Studio writes its own translucent filament colours. A separate `opacity` option was
+  rejected: two ways to say one thing need a rule for which wins. For the print only
+  "not opaque" counts, since FDM has a translucent filament or none: such a colour is a
+  filament of its own with the printer's `Bambu PLA Translucent` preset (PLA, because a
+  multi-colour object must bond with the `Bambu PLA Basic` beside it; PETG Translucent
+  would not), and the export says that the material is a guess to be corrected in the
+  slicer. How the pictures draw it: ADR-0019.
 - **`project: name` writes a Bambu Studio project**, `out/<name>.3mf`, for a `printer` of the
   printer database (default `bambu-lab-p1s`): objects in their print pose on plates of that
   bed, 5 mm apart, clear of the purge zone at the bed's front left corner.
@@ -175,9 +207,18 @@ and would go stale); `bed_mm` for projects (the bed must be the named printer's)
 - **OCCT STL writer** – no 3MF, no control over welding and objects.
 - **Re-tessellating in a worker for export** – a second mesh that can differ from what was
   checked and shown, and a worker round trip for every export.
+- **Wall thickness by OCCT offsets or a medial axis** – exact on analytic faces, but slow
+  and fragile on imported hulls and freeform skins, and not what the slicer receives.
+- **Rolling-sphere thickness** – ignores the direction of the wall and is kinder at edges,
+  but needs a nearest-surface search per sample instead of one ray; revisit if the ray
+  measure reports too many edges.
+- **Turning long objects in the script only (`pose`)** – the agent must know the bed of the
+  printer, and the same project exports for several printers.
 
 ## References
 
+- `crates/qoob3d-core/src/mesh/thickness.rs`, `crates/qoob3d-core/src/project/pose.rs`
+  (`turn_to_fit`), `crates/qoob3d-app/tests/service.rs` (`ag_sv_11_*`)
 - `crates/qoob3d-core/src/export/bambu.rs`, `crates/qoob3d-core/src/project/plates.rs`,
   `crates/qoob3d-project/src/service/slicer.rs`, `crates/qoob3d-app/tests/service.rs`
   (`ag_sv_10_*`)

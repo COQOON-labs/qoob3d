@@ -135,3 +135,52 @@ fn tight_fit_lets_a_long_part_fill_the_width_of_an_orthographic_image() {
     let sphere = cam.project(Vec3::new(584.0, 0.0, 0.0), aspect).unwrap();
     assert!(sphere.x < 0.65, "{sphere:?}");
 }
+
+/// AG-MC-17: a photo camera stands at its eye, looks at its target and
+/// maps points by the pinhole model.
+#[test]
+fn a_photo_camera_stands_at_its_eye_and_projects_like_a_pinhole() {
+    // 100 mm in front of the origin on -Y; half the image height is 50 mm
+    // at that distance (tan(fov / 2) = 0.5).
+    let eye = Vec3::new(0.0, -100.0, 0.0);
+    let cam = Camera::looking(eye, Vec3::ZERO, 0.0, 2.0 * 0.5f32.atan()).expect("a camera");
+    assert!(approx(cam.eye(), eye) && approx(cam.forward(), Vec3::Y));
+    assert!(approx(cam.right(), Vec3::X) && approx(cam.up(), Vec3::Z), "+Z is up");
+    assert_eq!(cam.projection, Projection::Perspective);
+    let ndc = |p: Vec3| cam.project(p, 1.0).expect("in front").truncate();
+    assert!((ndc(Vec3::ZERO)).length() < 1e-5, "the target is in the middle");
+    // 25 mm up is half way to the top edge, 30 mm right 0.6 of the way.
+    assert!((ndc(Vec3::new(0.0, 0.0, 25.0)) - Vec2::new(0.0, 0.5)).length() < 1e-4);
+    assert!((ndc(Vec3::new(30.0, 0.0, 0.0)) - Vec2::new(0.6, 0.0)).length() < 1e-4);
+    // Twice as far behind the target plane, a point appears a third smaller:
+    // 25 / (50 * 150 / 100).
+    assert!((ndc(Vec3::new(0.0, 50.0, 25.0)) - Vec2::new(0.0, 1.0 / 3.0)).length() < 1e-4);
+    assert!(cam.project(Vec3::new(0.0, -150.0, 0.0), 1.0).is_none(), "behind the camera");
+    assert!(Camera::looking(eye, eye, 0.0, 1.0).is_none(), "eye and target must differ");
+}
+
+#[test]
+fn a_photo_camera_rolls_clockwise_about_its_viewing_direction() {
+    let eye = Vec3::new(100.0, 0.0, 0.0);
+    // Looking along -X: up is +Z, right is +Y. Rolled a quarter turn
+    // clockwise (seen from behind the camera) its top points to its former
+    // right, +Y, and its right to its former bottom, -Z.
+    let level = Camera::looking(eye, Vec3::ZERO, 0.0, 0.5).expect("a camera");
+    assert!(approx(level.up(), Vec3::Z) && approx(level.right(), Vec3::Y));
+    let rolled =
+        Camera::looking(eye, Vec3::ZERO, std::f32::consts::FRAC_PI_2, 0.5).expect("a camera");
+    assert!(approx(rolled.up(), Vec3::Y) && approx(rolled.right(), Vec3::NEG_Z), "{rolled:?}");
+    assert!(approx(rolled.eye(), eye) && approx(rolled.forward(), Vec3::NEG_X));
+}
+
+#[test]
+fn focusing_moves_the_target_along_the_view_and_keeps_the_picture() {
+    let eye = Vec3::new(30.0, -40.0, 20.0);
+    let cam = Camera::looking(eye, Vec3::new(0.0, 0.0, 5.0), 0.2, 0.6).expect("a camera");
+    let far = cam.focused_at(1234.0);
+    assert!(approx(far.eye(), eye) && approx(far.forward(), cam.forward()));
+    assert!((far.distance - 1234.0).abs() < 1e-3);
+    let p = Vec3::new(3.0, 8.0, -2.0);
+    let (a, b) = (cam.project(p, 1.6).expect("seen"), far.project(p, 1.6).expect("seen"));
+    assert!((a.truncate() - b.truncate()).length() < 1e-4, "the same pixel: {a} {b}");
+}

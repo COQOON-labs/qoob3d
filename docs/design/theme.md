@@ -34,10 +34,23 @@ No second accent. Errors are red, warnings amber, both used sparingly.
 | `GRID_MINOR` / `GRID_MAJOR` | gray, α 0.35 / 0.6 | Grid (powers of ten) |
 | `PLATE_FILL` / `PLATE_BORDER` | slightly brighter than the background / light gray | Print bed |
 | `AXIS_X` / `AXIS_Y` / `AXIS_Z` | red / green / blue | Axes (Z as a line up to ¼ of the bed width) |
+| `CUT` | `0.807, 0.227, 0.042` (`#E8833A`) | Material in the cut of a section, flat, unlit (AG-MC-18) |
+| `THIN_COLOR` (`project_render.rs`) | `#FF00C8` as a part tint, lit | Walls thinner than the limit of a render (AG-MC-19) |
+| `PRINT_COLORS` (`project_render.rs`) | bed `#2F80ED`, stepped `#F2A900`, overhang `#E5484D` as tints, lit; half mixed with `PRINT_CLEAN` on faces a part does not declare as seen | A render with `print_surfaces` (AG-MC-28): where a part lies on the bed, shows terraces, needs support. Blue, amber and red stay apart for the common colour blindnesses |
+| A part's `color` with an opacity (`#RRGGBBAA`) | the part's tint, lit, blended over what is opaque behind it with that opacity | Translucent parts (AG-RD-02): one layer of glass; opaque in pictures that mark faces and in edges-only pictures |
+| `PRINT_CLEAN` (`project_render.rs`) | `#C8CCD0` as a part tint, lit | Every other face of that render, instead of the part's own colour, which could be one of the three |
+| `EDGE_COLOR` (`mcp/render.rs`) | `#FFE600`, flat, unlit | The visible edges of a render with `style: "edges"`, unless `edge_color` names another (AG-MC-22): yellow stands out over photos of grey ships and water |
 
 Lighting: key light from the top left as seen by the viewer, fill light from the bottom right,
 sky/ground ambient. This makes faces with different orientations distinguishable in every
 view.
+
+## App icon (`crates/qoob3d-app/assets/`, WA-OP-06)
+
+A cube with one corner cut out, in `ACCENT`, seen from the iso view and drawn by our own
+renderer, on a dark plate (gradient `#2A2E34` to `PANEL_BG_DARK`, hairline `#3A4048`). The
+plate is 824 px in a 1024 px picture with a corner radius of 186 px, the grid of macOS
+icons; the cube is 600 px wide. How the two files are made: `crates/qoob3d-app/assets/README.md`.
 
 ## Layout
 

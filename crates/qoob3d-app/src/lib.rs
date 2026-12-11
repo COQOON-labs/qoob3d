@@ -2,6 +2,7 @@
 //! tests (egui_kittest, ADR-0013) can drive the real app.
 
 pub mod app;
+pub mod bundle;
 pub mod cli;
 pub mod headless_render;
 pub mod i18n;

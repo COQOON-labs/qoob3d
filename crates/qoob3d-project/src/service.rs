@@ -15,10 +15,11 @@ mod discovery;
 mod hashes;
 mod http;
 mod jobs;
+mod overlaps;
 mod pool;
 mod probe;
 mod save;
-mod slicer;
+pub(crate) mod slicer;
 mod slots;
 pub(crate) mod snapshot;
 mod summary;
@@ -281,7 +282,11 @@ struct BuildBody {
 
 #[derive(Deserialize)]
 struct ExportBody {
+    #[serde(default)]
     parts: Vec<String>,
+    /// Adds the parts of this kit (part option `kit`, AG-KT-01).
+    #[serde(default)]
+    from_kit: Option<String>,
     format: String,
     /// One file `out/<kit>.<format>` with all parts, each `count` times in
     /// its print pose, arranged on the bed (AG-SV-09).
@@ -480,6 +485,7 @@ impl Service {
             ("POST", ["check"]) => self.check(&request.body),
             ("POST", ["run"]) => self.run(&request.body),
             ("POST", ["measure"]) => self.measure(&request.body),
+            ("POST", ["overlaps"]) => self.overlaps(&request.body),
             ("POST", ["save"]) => self.save(&request.body),
             ("GET", ["tasks"]) => self.tasks(),
             ("GET", ["task", id]) => self.task(id),
@@ -634,7 +640,17 @@ impl Service {
     /// `out/<part>.<format>`; STL and 3MF from the cached mesh (`[mesh]`
     /// settings, AG-PF-05), STEP from the BREP in a worker.
     fn export(&self, bytes: &[u8]) -> Answer {
-        let request: ExportBody = body(bytes)?;
+        let mut request: ExportBody = body(bytes)?;
+        if let Some(kit) = &request.from_kit {
+            let snapshot = self
+                .snapshot(None)
+                .map_err(|m| Failure::from(PartError::new(ErrorKind::Load, m)))?;
+            for part in snapshot.kit(kit).map_err(Failure::bad_request)? {
+                if !request.parts.contains(&part) {
+                    request.parts.push(part);
+                }
+            }
+        }
         let format = request.format.as_str();
         if !matches!(format, "stl" | "3mf" | "step") {
             return Err(Failure::bad_request(format!(
@@ -876,6 +892,27 @@ fn export_mesh(
     Ok(detail)
 }
 
+/// `mesh` as it lies on a square bed of `bed` mm: as posed if it has
+/// room, else turned about Z until it has (AG-SV-11), with the turn in
+/// degrees. What fits at no turn stays as it is.
+fn laid_on(mesh: &qoob3d_core::TriMesh, bed: f32) -> (qoob3d_core::TriMesh, Option<f64>) {
+    let fits =
+        mesh.bounds().is_none_or(|b| b.max[0] - b.min[0] <= bed && b.max[1] - b.min[1] <= bed);
+    let turn = if fits {
+        None
+    } else {
+        qoob3d_core::project::turn_to_fit(&[mesh], [bed; 2], 0.0, [0.0; 2])
+    };
+    match turn {
+        Some(deg) => {
+            let pose =
+                qoob3d_core::project::PrintPose { rotate: vec![([0.0, 0.0, 1.0], deg)], count: 1 };
+            (pose.apply(mesh), turn)
+        }
+        None => (mesh.clone(), None),
+    }
+}
+
 /// One file of all `objects` (name, posed mesh, count), each copy its own
 /// object, arranged on a bed `bed` mm wide (AG-SV-09).
 fn export_kit(
@@ -884,41 +921,49 @@ fn export_kit(
     format: &str,
     bed: f32,
 ) -> Result<Value, String> {
-    let copies: Vec<(String, &qoob3d_core::TriMesh)> = objects
+    let laid: Vec<(qoob3d_core::TriMesh, Option<f64>)> =
+        objects.iter().map(|(_, mesh, _)| laid_on(mesh, bed)).collect();
+    let copies: Vec<(String, &qoob3d_core::TriMesh, Option<f64>)> = objects
         .iter()
-        .flat_map(|(name, mesh, count)| {
+        .zip(&laid)
+        .flat_map(|((name, _, count), (mesh, turned))| {
             (1..=*count).map(move |i| {
                 let label = if *count > 1 { format!("{name} {i}") } else { name.clone() };
-                (label, mesh)
+                (label, mesh, *turned)
             })
         })
         .collect();
     let sizes: Vec<[f32; 2]> = copies
         .iter()
-        .map(|(_, m)| m.bounds().map_or([0.0; 2], |b| [b.max[0] - b.min[0], b.max[1] - b.min[1]]))
+        .map(|(_, m, _)| {
+            m.bounds().map_or([0.0; 2], |b| [b.max[0] - b.min[0], b.max[1] - b.min[1]])
+        })
         .collect();
     let centres = qoob3d_core::project::arrange(&sizes, bed);
-    let placed: Vec<(String, qoob3d_core::TriMesh)> = copies
+    let placed: Vec<(String, qoob3d_core::TriMesh, Option<f64>)> = copies
         .iter()
         .zip(&centres)
-        .map(|((name, mesh), c)| {
+        .map(|((name, mesh, turned), c)| {
             let mut m = (*mesh).clone();
             for p in &mut m.positions {
                 p[0] += c[0];
                 p[1] += c[1];
             }
-            (name.clone(), m)
+            (name.clone(), m, *turned)
         })
         .collect();
     let exported: Vec<ExportObject<'_>> =
-        placed.iter().map(|(name, mesh)| ExportObject { name: name.clone(), mesh }).collect();
+        placed.iter().map(|(name, mesh, _)| ExportObject { name: name.clone(), mesh }).collect();
     let data = if format == "3mf" { export::three_mf(&exported) } else { export::stl(&exported) };
     write_atomic(out, &data).map_err(|e| format!("{}: {e}", out.display()))?;
     let details: Vec<Value> = placed
         .iter()
-        .map(|(name, mesh)| {
+        .map(|(name, mesh, turned)| {
             let mut d = mesh_detail(mesh);
             d["object"] = json!(name);
+            if let Some(deg) = turned {
+                d["turned_deg"] = json!(deg);
+            }
             d
         })
         .collect();

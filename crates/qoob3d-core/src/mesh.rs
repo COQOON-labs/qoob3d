@@ -2,6 +2,11 @@
 //!
 //! Units are millimetres, coordinates are right-handed with +Z up (ADR-0006).
 
+pub mod bodies;
+pub(crate) mod hierarchy;
+pub mod printing;
+pub mod thickness;
+
 use std::collections::HashMap;
 
 /// Tessellated B-rep: shaded faces plus the feature edges drawn on top.
@@ -15,11 +20,12 @@ pub struct ShapeMesh {
     pub tints: Vec<Tint>,
 }
 
-/// The colour (sRGB) of the face vertices `vertices` of a [`ShapeMesh`].
+/// The colour (sRGB, then the opacity: 255 is opaque) of the face vertices
+/// `vertices` of a [`ShapeMesh`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tint {
     pub vertices: std::ops::Range<u32>,
-    pub color: [u8; 3],
+    pub color: [u8; 4],
 }
 
 /// An indexed triangle mesh with per-vertex normals.
@@ -95,13 +101,24 @@ impl ShapeMesh {
         out
     }
 
-    /// This mesh with all faces in `color` (sRGB), or as it is for `None`.
+    /// This mesh with all faces in `color` (sRGB and opacity), or as it is
+    /// for `None`.
     #[must_use]
-    pub fn tinted(mut self, color: Option<[u8; 3]>) -> ShapeMesh {
+    pub fn tinted(mut self, color: Option<[u8; 4]>) -> ShapeMesh {
         self.tints = color
             .map(|color| Tint { vertices: 0..self.faces.positions.len() as u32, color })
             .into_iter()
             .collect();
+        self
+    }
+
+    /// This mesh with every colour opaque: pictures that mark faces show
+    /// them on bodies one cannot look through.
+    #[must_use]
+    pub fn opaque(mut self) -> ShapeMesh {
+        for tint in &mut self.tints {
+            tint.color[3] = u8::MAX;
+        }
         self
     }
 }

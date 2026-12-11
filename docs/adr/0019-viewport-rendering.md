@@ -51,6 +51,18 @@ This topic absorbs the former decisions 0007 and 0015.
 - The texture has `COPY_SRC`. Readback (`qoob3d_render::headless`, `render-project`, tests)
   reads the sRGB-encoded bytes, which go into the PNG as they are.
 
+### Translucent bodies: the nearest layer, drawn last
+
+A part whose colour has an opacity (AG-PJ-10) is looked through (AG-RD-02, decided
+2026-12-10). The frame draws what is opaque first (bodies, edges, bed and grid), then the
+translucent triangles in two steps: their depth alone (`fs_glass_depth`, alpha 0), then
+their colour where a fragment has exactly that depth (`fs_glass`, `GreaterEqual` without
+depth write), blended with the colour's opacity. Only the nearest translucent face of a
+pixel is painted, so the picture does not depend on the order of parts or triangles and is
+the same on every run, which the agent's pictures and the tests need. The cost is that glass
+behind glass does not show. `set_scene` sorts the index buffer into opaque and translucent
+triangles once; no sorting per frame.
+
 ### Overlays are drawn with egui
 
 - wgpu renders only the scene. egui draws on top: ViewCube (`viewcube.rs`), home button,
@@ -82,6 +94,12 @@ This topic absorbs the former decisions 0007 and 0015.
 - **Correct the color in the egui callback** – egui offers no hook for that.
 - **ViewCube as a 3D object in wgpu** – text, hover and hit test would be laborious and less
   testable.
+- **Blend translucent triangles in the order they come** – the colour of two layers depends
+  on the order of the parts, and a closed glass body shows its own far side.
+- **Sort translucent triangles back to front per frame** – work on the CPU for every camera
+  move of the viewport, and still wrong where triangles cross.
+- **Order-independent transparency (weighted blended, depth peeling)** – more targets and
+  passes than a CAD picture of a few panes is worth; open if glass behind glass is missed.
 
 ## References
 
