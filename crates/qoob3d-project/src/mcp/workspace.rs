@@ -22,6 +22,10 @@ pub(super) struct Workspace {
     root: PathBuf,
 }
 
+/// What to do about a workspace folder that is not there (AG-MC-13).
+const ROOT_GONE: &str = "does not exist; if it was renamed or moved, the human changes the folder \
+                         after --root in the configuration of the MCP client and restarts it";
+
 /// A project name is one plain folder name (AG-MC-16).
 fn valid(name: &str) -> Result<(), Refusal> {
     let plain = !name.chars().any(|c| c.is_control() || c == '/' || c == '\\');
@@ -66,7 +70,7 @@ impl Workspace {
     /// `root` is no folder.
     pub(super) fn open(root: &Path) -> anyhow::Result<Self> {
         if !root.is_dir() {
-            bail!("workspace folder {} does not exist", root.display());
+            bail!("the workspace folder {} {ROOT_GONE}", root.display());
         }
         let root = root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
         Ok(Self { root })
@@ -76,9 +80,19 @@ impl Workspace {
         &self.root
     }
 
+    /// The workspace folder may be renamed while the server runs (AG-MC-13).
+    fn present(&self) -> Result<(), Refusal> {
+        if self.root.is_dir() {
+            return Ok(());
+        }
+        let root = self.root.display();
+        Err(Refusal("not_found", format!("the workspace folder {root} {ROOT_GONE}")))
+    }
+
     /// The project `name` of the workspace (the `in_project` of a tool).
     pub(super) fn project(&self, name: &str) -> Result<ProjectDir, Refusal> {
         valid(name)?;
+        self.present()?;
         let dir = self.root.join(name);
         if !is_project(&dir) {
             return Err(Refusal(
@@ -94,6 +108,7 @@ impl Workspace {
 
     /// `project_list` (AG-MC-14): `{root, projects: [{name}]}`, by name.
     pub(super) fn list(&self) -> Result<Value, Refusal> {
+        self.present()?;
         let entries = std::fs::read_dir(&self.root).map_err(|e| {
             Refusal("io", format!("reading the workspace {}: {e}", self.root.display()))
         })?;
@@ -111,6 +126,7 @@ impl Workspace {
     /// Whatever already has the name is left alone.
     pub(super) fn create(&self, name: &str) -> Result<Value, Refusal> {
         valid(name)?;
+        self.present()?;
         let dir = self.root.join(name);
         let failed = |e: String| Refusal("io", format!("creating the project {name:?}: {e}"));
         match std::fs::create_dir(&dir) {

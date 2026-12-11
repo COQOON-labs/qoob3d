@@ -3178,3 +3178,69 @@ fn ws_pre_07_a_client_starts_the_service_anew_when_it_stops_meanwhile() {
     assert!(alive(pid), "the new service runs");
     client.status().expect("the new service answers");
 }
+
+#[test]
+fn ws_pre_08_a_renamed_project_folder_gets_a_service_of_its_own() {
+    // WS-PRE-08: "A service belongs to the folder it was started in. When
+    // that folder is renamed or moved, the service answers no request any
+    // more and stops, also with jobs running; the next client at the new
+    // place starts a new one." The finding behind it (2026-12-11): the
+    // folder of all projects was renamed; `service.json` moved along, so
+    // every client at the new place went on talking to the old service,
+    // which looked for the project at the old path. A restart of the app
+    // did not help.
+    let mut p = Project::new("ws-pre-08", "[workers]\ncount = 1\n");
+    p.write("parts/normal.rhai", NORMAL);
+    let mut s = Service::start(&p);
+    s.wait_discovery();
+    let built = s.build(None);
+    assert_eq!(built_cached(&built), (set(&["Normal"]), set(&[])), "{built}");
+
+    let old_dir = p.dir.clone();
+    p.dir = p.root.join("renamed");
+    std::fs::rename(&old_dir, &p.dir).expect("rename the project folder");
+    // Asked at once, so this does not wait for the service to notice.
+    let project = client::ProjectDir::open(&p.dir).expect("project");
+    client::Client::connect(&project, &service_cmd(&p, BIN.as_ref()), START).expect("a service");
+    let next = Service::attach(&p);
+    assert_ne!(next.pid, s.pid, "the service of the old folder still answers");
+    assert!(
+        service_exits(&mut s, Duration::from_secs(10)),
+        "the service of the old folder stays\nlog:\n{}",
+        s.log()
+    );
+
+    // The project is whole at its new place, and nothing is at the old one.
+    next.wait_discovery();
+    let status = next.status();
+    assert_eq!(states(&status).get("Normal").map(String::as_str), Some("current"), "{status}");
+    assert_eq!(service_json(&p.dir).map(|(_, pid)| pid), Some(next.pid), "service.json");
+    assert!(!old_dir.exists(), "the old folder came back");
+}
+
+#[test]
+fn ws_pre_08_a_service_whose_folder_moved_stops_and_leaves_the_old_place_alone() {
+    // WS-PRE-08: nobody asks the service here; and another folder took the
+    // old name, whose files are not the service's to write or remove.
+    let mut p = Project::new("ws-pre-08-alone", "[workers]\ncount = 1\n");
+    p.write("parts/slow.rhai", &slow_parts_counting(15_000_000));
+    let mut s = Service::start(&p);
+    s.wait_discovery();
+    s.request("POST", "/build", Some(&json!({"parts": null, "wait_s": 0})));
+
+    let old_dir = p.dir.clone();
+    p.dir = p.root.join("renamed");
+    std::fs::rename(&old_dir, &p.dir).expect("rename the project folder");
+    let other = old_dir.join(".qoob3d/service.json");
+    std::fs::create_dir_all(old_dir.join(".qoob3d")).expect("another folder of the old name");
+    std::fs::write(&other, "{}").expect("write its service.json");
+
+    assert!(
+        service_exits(&mut s, Duration::from_secs(10)),
+        "the service stays although its folder moved\nlog:\n{}",
+        s.log()
+    );
+    assert_eq!(std::fs::read_to_string(&other).expect("read it"), "{}", "service.json");
+    assert!(!old_dir.join(".qoob3d/summary.json").exists(), "a summary at the old place");
+    assert!(workers_of(s.pid).is_empty(), "workers of the stopped service still run");
+}

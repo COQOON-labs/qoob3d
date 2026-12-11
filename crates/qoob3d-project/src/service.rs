@@ -8,6 +8,7 @@
 //! `Host` and no `Origin` (AG-HD-03, ADR-0055). A service never outlives its
 //! executable (WS-PRE-07): once another file took its place, the service
 //! stops as soon as nothing runs, and the next client starts the new program.
+//! Nor its folder (WS-PRE-08): renamed or moved, it has no project any more.
 
 mod bench;
 mod checks;
@@ -29,6 +30,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::Read as _;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -65,6 +67,8 @@ const IDLE_TICK: Duration = Duration::from_secs(1);
 
 pub(crate) struct Service {
     dir: PathBuf,
+    /// `service.lock` as this service holds it (WS-PRE-08).
+    lock_id: FileId,
     port: u16,
     /// Random per start; required in `X-Qoob3d-Token` (AG-HD-03).
     token: String,
@@ -91,6 +95,13 @@ pub(crate) struct Service {
     /// Slots this service holds, and requests that wait for one.
     slots_held: AtomicUsize,
     slots_waiting: AtomicUsize,
+}
+
+/// Device and inode: the same file under any path.
+type FileId = (u64, u64);
+
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    (meta.dev(), meta.ino())
 }
 
 /// The reason of a job that waits for the machine-wide budget (WS-PRE-06).
@@ -173,6 +184,7 @@ pub fn serve(dir: &Path) -> anyhow::Result<()> {
         }
         Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking service.lock"),
     }
+    let lock_id = file_id(&lock.metadata().context("reading service.lock")?);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("binding a port")?;
     let port = listener.local_addr()?.port();
     // Read once at the start (AG-PF-06); a broken file is reported by `/status`.
@@ -183,6 +195,7 @@ pub fn serve(dir: &Path) -> anyhow::Result<()> {
     let service = Arc::new(Service {
         pool: Arc::new(Pool::start(exe, workers.count, workers.recycle_mb)),
         dir,
+        lock_id,
         port,
         token: random_token(),
         task_writes: Mutex::new(()),
@@ -231,7 +244,9 @@ pub fn serve(dir: &Path) -> anyhow::Result<()> {
     summary.join().ok();
     service.wait_idle(STOP_WAIT);
     service.write_summary(None);
-    std::fs::remove_file(&service_json).ok();
+    if !service.moved() {
+        std::fs::remove_file(&service_json).ok();
+    }
     drop(lock);
     tracing::info!("project service stopped");
     Ok(())
@@ -331,6 +346,19 @@ impl Service {
         same && local && !request.origin
     }
 
+    /// The folder of this service is not at its path any more (WS-PRE-08):
+    /// renamed, moved or deleted, and perhaps another one took the name.
+    /// The lock it holds tells it; a folder that only cannot be read for a
+    /// moment counts as there.
+    fn moved(&self) -> bool {
+        match std::fs::metadata(layout::data_dir(&self.dir).join(layout::SERVICE_LOCK)) {
+            Ok(meta) => file_id(&meta) != self.lock_id,
+            Err(e) => {
+                matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            }
+        }
+    }
+
     /// Stops the service from any thread: the accept loop is woken by a
     /// connection of its own and sees the flag.
     fn stop(&self) {
@@ -343,11 +371,17 @@ impl Service {
     /// (WS-PRE-05); a job that ends starts the idle time anew. And stops
     /// it once its executable was replaced and neither a job nor a request
     /// runs (WS-PRE-07): its workers would be another build than itself, so
-    /// the next client starts the new program instead.
+    /// the next client starts the new program instead. At once, jobs or
+    /// not, when its folder was moved (WS-PRE-08).
     fn watch_idle(&self, idle: Duration) {
         let mut quiet_since = Instant::now();
         while !self.stopping.load(Ordering::SeqCst) {
             std::thread::sleep(IDLE_TICK.min(idle));
+            if self.moved() {
+                tracing::info!(dir = %self.dir.display(), "the project folder was moved, stopping");
+                self.stop();
+                continue;
+            }
             if self.lock().jobs.values().any(|j| !j.state.finished()) {
                 quiet_since = Instant::now();
                 continue;
@@ -443,7 +477,18 @@ impl Service {
             Ok(request) if self.allowed(&request) => {
                 self.touch();
                 answering = Some(Answering::begin(&self.answering));
-                let reply = self.route(&request, start);
+                let reply = if self.moved() {
+                    self.stopping.store(true, Ordering::SeqCst);
+                    self.changed.notify_all();
+                    let message = format!(
+                        "the project folder {} was renamed or moved, its service stops; a \
+                         client at the new place starts a new one",
+                        self.dir.display()
+                    );
+                    envelope(Err(Failure::not_found(message)), start)
+                } else {
+                    self.route(&request, start)
+                };
                 self.touch();
                 reply
             }

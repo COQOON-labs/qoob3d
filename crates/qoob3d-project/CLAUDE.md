@@ -57,7 +57,8 @@ subcommands here.
   queue and parallel part scheduling, cache hits; `pool.rs` warm workers of the service's own
   executable only (WS-PRE-07: `Program` remembers its size and modification time, a replaced
   file starts no worker and `Pool::replaced` makes `Service::watch_idle` stop the service
-  once no job and no request runs), time/memory/crash
+  once no job and no request runs; a renamed or moved project folder stops it at once,
+  `Service::moved` by the inode of `service.lock`, WS-PRE-08), time/memory/crash
   limits, replacement, recycling above `[workers] recycle_mb` (AG-PF-03); `discovery.rs`
   declaration discovery (ADR-0055): every changed part or check file goes to a worker
   (`Probe::Declare`) on a thread of its own, answers and load errors cached by file and

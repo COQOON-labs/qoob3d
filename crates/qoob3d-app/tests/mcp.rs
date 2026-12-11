@@ -4035,7 +4035,34 @@ fn ag_mc_13_mcp_refuses_a_root_that_is_no_folder() {
     let out = cli(&p.root, &["mcp", "--root", &missing.display().to_string()], CLI);
     assert_ne!(out.code, Some(0), "stdout {:?}", out.stdout);
     assert!(out.stderr.contains("nowhere"), "the error names the folder: {}", out.stderr);
+    assert!(out.stderr.contains("--root"), "the error names the setting: {}", out.stderr);
     assert!(out.stdout.is_empty(), "nothing but protocol messages on stdout: {}", out.stdout);
+}
+
+#[test]
+fn ag_mc_13_a_root_renamed_while_the_server_runs_is_named_with_the_setting() {
+    // AG-MC-13: "A ROOT that is gone while the server runs refuses every
+    // tool that needs it with kind `not_found`, naming the folder and
+    // `--root`", instead of reporting the projects as unknown.
+    let mut p = small_project("mcp-ws-renamed");
+    let mut mcp = Mcp::open_workspace(&p);
+    mcp.call("project_list", &json!({})).ok();
+    let old = p.root.clone();
+    let gone = old.with_extension("gone");
+    std::fs::rename(&old, &gone).expect("rename the workspace");
+    (p.dir, p.root) = (gone.join("project"), gone);
+    for (tool, arguments) in [
+        ("project_list", json!({})),
+        ("project_status", json!({"in_project": "project"})),
+        ("project_create", json!({"name": "new"})),
+    ] {
+        let answer = mcp.call(tool, &arguments);
+        let name = old.file_name().expect("name").to_string_lossy();
+        answer.refused(&["--root", &name], tool);
+        assert_eq!(answer.error_kind(), "not_found", "{tool}: {}", answer.envelope);
+    }
+    assert!(!old.exists(), "nothing is made at the old place");
+    mcp.finish();
 }
 
 #[test]

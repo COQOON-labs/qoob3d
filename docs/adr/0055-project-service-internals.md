@@ -148,6 +148,15 @@ caches the answer by the bytes of the file and its literally imported modules.
   says to run it again. `Client::connect` looks again while it waits, so a service that
   stops meanwhile (this way or idle) is followed by a new one instead of being reported as
   busy; it starts at most one service per call and no longer tries the lock once it did.
+- **Nor its folder** (WS-PRE-08). Finding of 2026-12-11: the folder of all projects was
+  renamed while a service ran. `service.json` moved along, so clients at the new place went
+  on talking to the old service, which looked for the project at the old path; a restart of
+  the app did not help. Now the service compares device and inode of the `service.lock` at its
+  path with the one it holds, for every request and once a second: another file or none means
+  that the folder moved. It then refuses the request and stops at once, also with jobs running (their
+  results would go to the old path), and leaves the old path alone. Clients need no
+  change: an error answer is no service, and `Client::connect` waits for the old one to go. A
+  deleted `service.lock` counts as moved too, so there are never two services in one folder.
 
 ### Machine-wide worker budget
 
@@ -251,5 +260,5 @@ pure Rust; a hand-written parser or hash would cost more to maintain. `qoob3d-pr
   `crates/qoob3d-project/src/client.rs`, `crates/qoob3d-kernel/src/script/project.rs`,
   `crates/qoob3d-kernel/src/script/limits.rs`, `crates/qoob3d-core/src/project/layout.rs`
 - Requirements: `docs/requirements/agent.md` (AG-HD-01 … AG-HD-09, AG-PJ-05, sections 2–6),
-  `docs/requirements/workspace.md` (WS-PRE-01 … WS-PRE-07)
+  `docs/requirements/workspace.md` (WS-PRE-01 … WS-PRE-08)
 - Related: ADR-0053, ADR-0054, ADR-0057
