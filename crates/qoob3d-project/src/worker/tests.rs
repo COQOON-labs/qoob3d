@@ -12,7 +12,7 @@ use super::{KERNEL_FINGERPRINT, key_version};
 /// The files of `qoob3d-core` the fingerprint covers: its manifest and the
 /// code the kernel runs while it builds. Written here a second time, so a
 /// list in `build.rs` that differs fails the fingerprint test.
-const CORE_FILES: [&str; 8] = [
+const CORE_FILES: [&str; 13] = [
     "Cargo.toml",
     "src/export.rs",
     "src/font.rs",
@@ -21,13 +21,18 @@ const CORE_FILES: [&str; 8] = [
     "src/import/stl.rs",
     "src/import/three_mf.rs",
     "src/mesh.rs",
+    "src/mesh/hierarchy.rs",
+    "src/mesh/printing.rs",
+    "src/mesh/thickness.rs",
+    "src/project/faces.rs",
+    "src/project/pose.rs",
 ];
 
 /// What the kernel takes from `qoob3d_core::project` without it changing a
 /// build result: part options of the declarations (kept in the service's
 /// memory, never in the cache) and the `[mesh]` settings, whose values
 /// enter the key through `key_version`.
-const DECLARATION_ONLY: [&str; 4] = ["COLOR_NAMES", "Mesh", "PrintPose", "parse_color"];
+const DECLARATION_ONLY: [&str; 3] = ["COLOR_NAMES", "Mesh", "parse_color"];
 
 /// The path packages cargo builds the kernel with, and their folders.
 const PATH_PACKAGES: [(&str, &str); 3] = [

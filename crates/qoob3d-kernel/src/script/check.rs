@@ -16,14 +16,20 @@ use rhai::{Dynamic, Engine, FnPtr, NativeCallContext};
 use serde_json::{Value, json};
 
 use super::api::{Rr, num, runtime};
-use super::{PartMode, RunOptions, RunOutput, ScriptError, Shape, read_brep, script_error};
+use super::{
+    DeclaredPart, PartMode, RunOptions, RunOutput, ScriptError, Shape, read_brep, script_error,
+};
 
 /// What checks and `part("Name")` work on.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CheckOptions {
     /// BREP files of the built parts `part("Name")` returns; other names
     /// are parts this run built itself, or errors.
     pub built: BTreeMap<String, PathBuf>,
+    /// How the built parts are declared: `print_report("Name")` takes the
+    /// print pose and the visible faces from here (AG-SC-41). Parts this
+    /// run declares itself need no entry.
+    pub declared: Vec<DeclaredPart>,
     /// Run only the checks with these names; `None` = all.
     pub only: Option<Vec<String>>,
 }
@@ -63,42 +69,65 @@ impl CheckResult {
     }
 }
 
-pub(super) fn register(engine: &mut Engine, output: &Rc<RefCell<RunOutput>>, options: &RunOptions) {
-    // True while the closure of the last entry of `output.checks` runs.
-    let active = Rc::new(Cell::new(false));
-    register_part(engine, output, &active, options.check.built.clone());
-    register_check(engine, output, &active, options);
-    register_expectations(engine, output, &active);
+/// The built parts of a run: what `part("Name")` answers.
+pub(super) struct Parts {
+    output: Rc<RefCell<RunOutput>>,
+    /// True while the closure of the last entry of `output.checks` runs.
+    active: Rc<Cell<bool>>,
+    files: BTreeMap<String, PathBuf>,
+    declared: Vec<DeclaredPart>,
+    loaded: RefCell<BTreeMap<String, Shape>>,
 }
 
-fn register_part(
-    engine: &mut Engine,
-    output: &Rc<RefCell<RunOutput>>,
-    active: &Rc<Cell<bool>>,
-    files: BTreeMap<String, PathBuf>,
-) {
-    let (out, active) = (Rc::clone(output), Rc::clone(active));
-    let loaded: RefCell<BTreeMap<String, Shape>> = RefCell::default();
-    engine.register_fn("part", move |name: &str| -> Rr<Shape> {
-        if active.get()
-            && let Some(check) = out.borrow_mut().checks.last_mut()
+impl Parts {
+    /// The built shape of the part `name`; a check that asks is recorded
+    /// as having read it.
+    pub(super) fn shape(&self, name: &str) -> Rr<Shape> {
+        if self.active.get()
+            && let Some(check) = self.output.borrow_mut().checks.last_mut()
         {
             check.parts_read.push(name.to_owned());
         }
-        if let Some(shape) = loaded.borrow().get(name) {
+        if let Some(shape) = self.loaded.borrow().get(name) {
             return Ok(shape.clone());
         }
-        if let Some(file) = files.get(name) {
+        if let Some(file) = self.files.get(name) {
             let shape = read_brep(file).map_err(|e| runtime(format!("part {name:?}: {e}")))?;
-            loaded.borrow_mut().insert(name.to_owned(), shape.clone());
+            self.loaded.borrow_mut().insert(name.to_owned(), shape.clone());
             return Ok(shape);
         }
-        let out = out.borrow();
+        let out = self.output.borrow();
         match out.shapes.iter().rev().find(|(n, _)| n == name) {
             Some((_, shape)) if out.parts.iter().any(|p| p.name == name) => Ok(shape.clone()),
             _ => Err(runtime(format!("part {name:?} is not built and current"))),
         }
+    }
+
+    /// How the part `name` is declared: by this run, else by the caller.
+    pub(super) fn declared(&self, name: &str) -> Option<DeclaredPart> {
+        let own = self.output.borrow().parts.iter().rev().find(|p| p.name == name).cloned();
+        own.or_else(|| self.declared.iter().find(|p| p.name == name).cloned())
+    }
+}
+
+pub(super) fn register(
+    engine: &mut Engine,
+    output: &Rc<RefCell<RunOutput>>,
+    options: &RunOptions,
+) -> Rc<Parts> {
+    let active = Rc::new(Cell::new(false));
+    let parts = Rc::new(Parts {
+        output: Rc::clone(output),
+        active: Rc::clone(&active),
+        files: options.check.built.clone(),
+        declared: options.check.declared.clone(),
+        loaded: RefCell::default(),
     });
+    let built = Rc::clone(&parts);
+    engine.register_fn("part", move |name: &str| built.shape(name));
+    register_check(engine, output, &active, options);
+    register_expectations(engine, output, &active);
+    parts
 }
 
 fn register_check(

@@ -1177,6 +1177,47 @@ fn ag_rd_01_render_project_builds_and_renders_views_sizes_and_parts() {
     }
 }
 
+/// AG-MC-17..19: the pictures of a photo camera, a section and thin walls
+/// (their pixels are checked through the MCP tool, `tests/mcp.rs`), and the
+/// line that tells a caller what the picture shows.
+#[test]
+fn ag_mc_17_render_project_reports_the_camera_the_cut_and_what_is_thin() {
+    let p = abde("render-camera");
+    p.write("parts/fin.rhai", "part(\"Fin\", #{}, |deps| box(0.3, 10, 10).move(0, 40, 0));\n");
+    let details = |name: &str, extra: &[&str]| -> Value {
+        let extra = [&["--size", "300x200"][..], extra].concat();
+        let (out, _) = render_project(&p, name, &extra);
+        assert_eq!(out.code, Some(0), "render-project {extra:?}: {}{}", out.stdout, out.stderr);
+        let last = out.stdout.lines().last().unwrap_or_default();
+        let json = last.strip_prefix("details: ").unwrap_or_else(|| panic!("last line: {last}"));
+        serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"))
+    };
+    let small = ["--size", "300x200"];
+    let iso = rendered(&p, "iso.png", &small, (300, 200));
+    assert_eq!(details("iso.png", &[]), json!({"views": [{"view": "iso"}]}));
+
+    let camera = ["--camera", "150,-120,80,10,0,5", "--focal", "35"];
+    let photo = rendered(&p, "photo.png", &[&small[..], &camera[..]].concat(), (300, 200));
+    assert!(photo != iso, "the camera's picture is its own");
+    let shot = details("photo.png", &camera)["views"][0].clone();
+    assert_eq!(shot["eye"], json!([150.0, -120.0, 80.0]), "{shot}");
+    // 35 mm on 3:2 sees 2 atan(12 / 35) of height.
+    let fov = 2.0 * (12.0f64 / 35.0).atan().to_degrees();
+    assert!((shot["fov_deg"].as_f64().unwrap_or(0.0) - fov).abs() < 1e-9, "{shot}");
+
+    let cut = ["--view", "front", "--section", "xz:0", "--thin", "0.4"];
+    let front = rendered(&p, "front.png", &[&small[..], &["--view", "front"]].concat(), (300, 200));
+    assert!(rendered(&p, "cut.png", &[&small[..], &cut[..]].concat(), (300, 200)) != front);
+    let found = details("cut.png", &cut);
+    assert_eq!(found["views"], json!([{"view": "front", "cut_away": "y < 0"}]), "{found}");
+    // Both faces of the fin, 10 × 10 each.
+    assert_eq!(found["thin"]["area_mm2"], json!(200.0), "{found}");
+    assert_eq!(found["thin"]["thinnest_mm"], json!(0.3), "{found}");
+
+    let (out, png) = render_project(&p, "both.png", &["--camera", "1,2,3,4,5,6", "--view", "top"]);
+    assert!(out.code.is_some_and(|c| c != 0) && png.is_none(), "a camera and a view are refused");
+}
+
 // ===========================================================================
 // AG-TK-05: binding parts and checks through the service
 // ===========================================================================
@@ -1683,4 +1724,145 @@ fn ag_hd_11_bbox_is_bitwise_the_same_in_build_measure_cache_and_scripts() {
         let shown = &run["shapes"][0]["bbox"];
         assert_eq!(bbox_bits(shown, name), bits, "{name}: shape of /run: {shown}");
     }
+}
+
+// ===========================================================================
+// WA-OP-05: the macOS app bundle
+// ===========================================================================
+
+/// `qoob3d bundle <dir>` in the folder `apps` of a test's root.
+#[cfg(target_os = "macos")]
+fn bundled(p: &Project, extra: &[&str]) -> (std::path::PathBuf, support::CliOut) {
+    let dir = p.root.join("apps");
+    std::fs::create_dir_all(&dir).expect("create the apps folder");
+    let args = [&["bundle", dir.to_str().expect("utf-8 temp path")][..], extra].concat();
+    (dir.join("QOOB3D.app"), cli(&p.root, &args, CLI))
+}
+
+/// A macOS tool's standard output, trimmed; the tool must succeed.
+#[cfg(target_os = "macos")]
+fn apple(tool: &str, args: &[&str], file: &Path) -> String {
+    let out = std::process::Command::new(tool).args(args).arg(file).output().expect(tool);
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(out.status.success(), "{tool} {args:?} {}: {text}", file.display());
+    text
+}
+
+/// The bundle is checked by Apple's own tools, not by a reader of ours:
+/// `plutil` reads the property list, `sips` the icon file, and the
+/// executable inside is started.
+#[cfg(target_os = "macos")]
+#[test]
+fn wa_op_05_bundle_writes_an_app_the_finder_can_start() {
+    let p = Project::new("bundle", "");
+    let (app, out) = bundled(&p, &[]);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, format!("wrote {}\n", app.display()));
+
+    let plist = app.join("Contents/Info.plist");
+    apple("/usr/bin/plutil", &["-lint"], &plist);
+    let entry = |key: &str| apple("/usr/bin/plutil", &["-extract", key, "raw"], &plist);
+    assert_eq!(entry("CFBundleExecutable"), "qoob3d");
+    assert_eq!(entry("CFBundleIconFile"), "qoob3d.icns");
+    assert_eq!(entry("CFBundleIdentifier"), "com.coqoon.qoob3d");
+    assert_eq!(entry("CFBundlePackageType"), "APPL");
+    assert_eq!(entry("CFBundleShortVersionString"), env!("CARGO_PKG_VERSION"));
+    assert_eq!(entry("NSHighResolutionCapable"), "true");
+
+    let icon = app.join("Contents/Resources/qoob3d.icns");
+    let size = apple("/usr/bin/sips", &["-g", "pixelWidth", "-g", "pixelHeight"], &icon);
+    assert!(size.contains("pixelWidth: 1024") && size.contains("pixelHeight: 1024"), "{size}");
+
+    // The executable is this binary, byte for byte, and it runs.
+    let executable = app.join("Contents/MacOS/qoob3d");
+    let copy = std::fs::read(&executable).expect("the bundle's executable");
+    assert!(copy == std::fs::read(BIN).expect("the binary"), "the executable is a copy");
+    let version = std::process::Command::new(&executable).arg("--version").output();
+    let version =
+        String::from_utf8_lossy(&version.expect("run the executable").stdout).into_owned();
+    assert_eq!(version, format!("qoob3d {}\n", env!("CARGO_PKG_VERSION")));
+    assert_eq!(std::fs::read(app.join("Contents/PkgInfo")).expect("PkgInfo"), b"APPL????");
+}
+
+/// The executable inside a bundle run with `args`: (exit code, stderr).
+#[cfg(target_os = "macos")]
+fn from_inside(app: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = std::process::Command::new(app.join("Contents/MacOS/qoob3d"))
+        .args(args)
+        .output()
+        .expect("run the bundle's executable");
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn wa_op_05_bundle_replaces_its_own_app_also_from_inside_it() {
+    let p = Project::new("bundle-again", "");
+    let (app, out) = bundled(&p, &[]);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    let apps = p.root.join("apps");
+    let apps_arg = apps.to_str().expect("utf-8 temp path");
+    let executable = app.join("Contents/MacOS/qoob3d");
+    let binary = std::fs::read(BIN).expect("the binary");
+
+    // The app's own copy would link to itself: refused, the app stays.
+    let (code, stderr) = from_inside(&app, &["bundle", apps_arg, "--link"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("--link from inside the app it replaces"), "{stderr}");
+    assert!(std::fs::read(&executable).expect("still there") == binary, "the app is untouched");
+
+    // It can write itself anew: the copy is taken before the old app goes.
+    std::fs::write(app.join("Contents/stale.txt"), "old").expect("write into the bundle");
+    let (code, stderr) = from_inside(&app, &["bundle", apps_arg]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!app.join("Contents/stale.txt").exists(), "the old bundle went as a whole");
+    assert!(std::fs::read(&executable).expect("the new copy") == binary, "a complete copy");
+
+    // As a link the app is whatever was built last.
+    let (_, out) = bundled(&p, &["--link"]);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    let target = std::fs::read_link(&executable).expect("the executable is a link");
+    assert_eq!(target, Path::new(BIN).canonicalize().expect("the binary"));
+    let (code, stderr) = from_inside(&app, &["--version"]);
+    assert_eq!(code, Some(0), "the linked executable runs: {stderr}");
+    let names: Vec<_> = std::fs::read_dir(&apps)
+        .expect("the apps folder")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(names, ["QOOB3D.app"], "nothing is left beside the app");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn wa_op_05_bundle_leaves_a_foreign_app_and_a_missing_folder_alone() {
+    let p = Project::new("bundle-foreign", "");
+    // A folder of that name that is not ours stays as it is.
+    let foreign = p.root.join("other");
+    std::fs::create_dir_all(foreign.join("QOOB3D.app")).expect("create a foreign app");
+    std::fs::write(foreign.join("QOOB3D.app/mine.txt"), "mine").expect("write");
+    let out = cli(&p.root, &["bundle", foreign.to_str().expect("utf-8")], CLI);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("was not written by `qoob3d bundle`"), "{}", out.stderr);
+    assert_eq!(std::fs::read(foreign.join("QOOB3D.app/mine.txt")).expect("kept"), b"mine");
+    let names: Vec<_> = std::fs::read_dir(&foreign)
+        .expect("the folder")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(names, ["QOOB3D.app"], "nothing was written beside it");
+
+    // A folder that does not exist is not created.
+    let missing = p.root.join("missing");
+    let out = cli(&p.root, &["bundle", missing.to_str().expect("utf-8")], CLI);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("is not a folder") && !missing.exists(), "{}", out.stderr);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn wa_op_05_bundle_is_refused_where_there_are_no_app_bundles() {
+    let p = Project::new("bundle", "");
+    let out = cli(&p.root, &["bundle", p.root.to_str().expect("utf-8 temp path")], CLI);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("only on macOS"), "{}", out.stderr);
+    assert!(!p.root.join("QOOB3D.app").exists());
 }

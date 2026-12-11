@@ -30,7 +30,7 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(20);
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout of requests to a connected service: a busy service may answer
 /// slower than the 1 s start probe without counting as gone.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest body buffer reserved up front from a `Content-Length`.
 const MAX_PREALLOC: usize = 64 << 20;
 
@@ -194,7 +194,8 @@ pub struct Part {
     pub state: PartState,
     /// Cache key of the last successful build.
     pub key: Option<String>,
-    /// `#RRGGBB`, if the part declares a colour (AG-PJ-07).
+    /// `#RRGGBB`, or `#RRGGBBAA` with an opacity, if the part declares a
+    /// colour (AG-PJ-07, AG-PJ-10).
     #[serde(default)]
     pub color: Option<String>,
 }

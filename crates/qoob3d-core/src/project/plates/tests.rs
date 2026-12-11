@@ -2,12 +2,31 @@ use super::*;
 
 #[test]
 fn colors_are_six_hex_digits_after_a_hash_or_a_basic_name() {
-    assert_eq!(parse_color("#C0392B"), Some([0xC0, 0x39, 0x2B]));
-    assert_eq!(parse_color("#c0392b"), Some([0xC0, 0x39, 0x2B]));
-    assert_eq!(parse_color("white"), Some([0xFF; 3]));
+    assert_eq!(parse_color("#C0392B"), Some([0xC0, 0x39, 0x2B, 0xFF]));
+    assert_eq!(parse_color("#c0392b"), Some([0xC0, 0x39, 0x2B, 0xFF]));
+    assert_eq!(parse_color("white"), Some([0xFF; 4]));
     assert_eq!(parse_color("Grey"), parse_color("gray"));
-    for bad in ["C0392B", "#C0392", "#C0392BFF", "#GG0000", "RAL 9016", "reddish", "", "#+1+2+3"] {
+    for bad in ["C0392B", "#C0392", "#C0392BF", "#GG0000", "RAL 9016", "reddish", "", "#+1+2+3"] {
         assert_eq!(parse_color(bad), None, "{bad:?}");
+    }
+}
+
+/// AG-PJ-10: two more digits are the opacity of a translucent material.
+#[test]
+fn ag_pj_10_a_colour_of_eight_digits_carries_its_opacity() {
+    assert_eq!(parse_color("#303A4280"), Some([0x30, 0x3A, 0x42, 0x80]));
+    assert_eq!(parse_color("#303a42ff"), parse_color("#303A42"));
+    assert_eq!(parse_color("#303A4200"), Some([0x30, 0x3A, 0x42, 0x00]));
+    // Glass without a colour of its own has a name.
+    assert_eq!(parse_color("Clear"), Some([0xFF, 0xFF, 0xFF, 0x40]));
+    for bad in ["#303A428", "#303A42800", "#303A42GG", "#303A42 80", "#éé303A4"] {
+        assert_eq!(parse_color(bad), None, "{bad:?}");
+    }
+    // An opaque colour is spelt with six digits, whichever way it came.
+    assert_eq!(color_text([0x30, 0x3A, 0x42, 0x80]), "#303A4280");
+    assert_eq!(color_text([0x30, 0x3A, 0x42, 0xFF]), "#303A42");
+    for text in ["#C0392B", "#303A4280", "#00000001"] {
+        assert_eq!(parse_color(text).map(color_text).as_deref(), Some(text));
     }
 }
 
@@ -52,7 +71,7 @@ fn a_kit_larger_than_one_bed_spreads_over_plates() {
         [71.0, 43.0],
     ];
     let bed = [256.0, 256.0];
-    let placed = plates(&sizes, &[0; 9], bed, [0.0; 2]);
+    let placed = plates(&sizes, &[0; 9], &[], bed, [0.0; 2]);
     assert_packed(&sizes, &placed, bed);
     let count = placed.iter().map(|p| p.plate).max().map_or(0, |m| m + 1);
     assert_eq!(count, 3, "two hull pieces per plate: {placed:?}");
@@ -63,7 +82,7 @@ fn a_kit_larger_than_one_bed_spreads_over_plates() {
 fn groups_never_share_a_plate_and_keep_their_order() {
     let sizes = [[20.0, 20.0]; 5];
     let groups = [7, 3, 7, 3, 9];
-    let placed = plates(&sizes, &groups, [256.0, 256.0], [0.0; 2]);
+    let placed = plates(&sizes, &groups, &[], [256.0, 256.0], [0.0; 2]);
     assert_packed(&sizes, &placed, [256.0, 256.0]);
     let plate_of = |g: usize| -> Vec<usize> {
         let mut p: Vec<usize> =
@@ -77,7 +96,7 @@ fn groups_never_share_a_plate_and_keep_their_order() {
 #[test]
 fn a_footprint_larger_than_the_bed_gets_a_plate_of_its_own_and_is_reported() {
     let sizes = [[300.0, 50.0], [20.0, 20.0]];
-    let placed = plates(&sizes, &[0, 0], [256.0, 256.0], [0.0; 2]);
+    let placed = plates(&sizes, &[0, 0], &[], [256.0, 256.0], [0.0; 2]);
     assert!(!placed[0].fits);
     assert_eq!(placed[0].centre, [128.0, 128.0]);
     assert!(placed[1].fits);
@@ -88,7 +107,7 @@ fn a_footprint_larger_than_the_bed_gets_a_plate_of_its_own_and_is_reported() {
 fn a_plate_takes_rows_until_its_depth_is_used() {
     // 246 mm usable: two rows of 100 mm depth and a gap fit, a third does not.
     let sizes = [[200.0, 100.0]; 3];
-    let placed = plates(&sizes, &[0; 3], [256.0, 256.0], [0.0; 2]);
+    let placed = plates(&sizes, &[0; 3], &[], [256.0, 256.0], [0.0; 2]);
     assert_eq!(placed.iter().map(|p| p.plate).collect::<Vec<_>>(), [0, 0, 1]);
     assert_eq!(placed[1].centre, [105.0, 160.0]);
 }
@@ -103,15 +122,30 @@ fn footprints_keep_out_of_the_empty_corner() {
     };
     // A row of small parts starts beside the zone; the next row is behind it.
     let sizes = [[60.0, 40.0], [60.0, 40.0], [60.0, 40.0], [60.0, 40.0], [60.0, 20.0]];
-    let placed = plates(&sizes, &[0; 5], [256.0, 256.0], corner);
+    let placed = plates(&sizes, &[0; 5], &[], [256.0, 256.0], corner);
     assert_packed(&sizes, &placed, [256.0, 256.0]);
     assert_eq!(placed[0].centre, [5.0 + 18.0 + 30.0, 25.0]);
     assert!(sizes.iter().zip(&placed).all(|(s, p)| !overlaps(*s, p)), "{placed:?}");
     // 240 mm wide: no room beside the zone, so the row lies behind it.
     let wide = [[240.0, 50.0]];
-    let placed = plates(&wide, &[0], [256.0, 256.0], corner);
+    let placed = plates(&wide, &[0], &[], [256.0, 256.0], corner);
     assert_eq!((placed[0].centre, placed[0].fits), ([125.0, 5.0 + 28.0 + 25.0], true));
     // 240 × 240 has no room behind the zone either: reported, not hidden.
-    let placed = plates(&[[240.0, 240.0]], &[0], [256.0, 256.0], corner);
+    let placed = plates(&[[240.0, 240.0]], &[0], &[], [256.0, 256.0], corner);
     assert!(!placed[0].fits);
+}
+
+#[test]
+fn ag_sv_11_a_turned_object_has_a_plate_for_itself_and_fits() {
+    // The second footprint was turned to lie on the bed: its box of
+    // 246 x 246 would not pass the corner zone, its outline does.
+    let sizes = [[50.0, 50.0], [246.0, 246.0], [50.0, 50.0]];
+    let placed = plates(&sizes, &[0; 3], &[false, true, false], [256.0, 256.0], [18.0, 28.0]);
+    assert!(placed.iter().all(|p| p.fits), "{placed:?}");
+    assert_eq!(placed[1].centre, [128.0, 128.0], "centred on its plate");
+    assert_ne!(placed[1].plate, placed[0].plate, "nothing shares its plate");
+    assert_eq!(placed[0].plate, placed[2].plate, "the others share one");
+    // Unmarked, the same footprint does not fit.
+    let unmarked = plates(&sizes, &[0; 3], &[], [256.0, 256.0], [18.0, 28.0]);
+    assert!(!unmarked[1].fits);
 }

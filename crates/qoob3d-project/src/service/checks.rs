@@ -161,7 +161,8 @@ impl Service {
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            let probe = Probe::Check { name: source.name.clone() };
+            let probe =
+                Probe::Check { name: source.name.clone(), declared: snapshot.declarations() };
             let limits = &snapshot.config.limits;
             let start = std::time::Instant::now();
             let (meta, error) =

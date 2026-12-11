@@ -13,6 +13,7 @@ mod imports;
 mod limits;
 mod measure;
 mod polyhedron;
+mod printing;
 mod profile;
 mod project;
 mod select;
@@ -35,7 +36,7 @@ use crate::occt::{self, occ};
 use crate::tessellate::{tessellate_angle, tessellate_raw};
 
 pub use check::{CheckOptions, CheckResult, Expectation};
-pub use measure::{common_volume, distance};
+pub use measure::{Bounds, common, common_volume, distance};
 pub use project::{DeclaredPart, PartMode};
 
 /// Call depth limit (AG-SC-02). Rhai's own default differs between debug
@@ -344,7 +345,10 @@ fn evaluate(
         None
     };
     project::register(&mut engine, &output, options);
-    check::register(&mut engine, &output, options);
+    let parts = check::register(&mut engine, &output, options);
+    if !declare {
+        printing::register(&mut engine, options.mesh, &parts);
+    }
 
     let mut scope = Scope::new();
     let outcome = engine.run_with_scope(&mut scope, source);

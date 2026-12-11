@@ -6,11 +6,13 @@
 //! decides what has to be built. Paths handed out are relative to the
 //! project root.
 
+mod faces;
 mod graph;
 mod imports;
 pub mod layout;
 mod plates;
 mod pose;
+pub mod poses;
 mod values;
 
 use std::path::{Path, PathBuf};
@@ -18,10 +20,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use faces::{FaceRule, Faces};
 pub use graph::{Graph, PartDecl};
 pub use imports::resolve_imports;
-pub use plates::{COLOR_NAMES, Placement, parse_color, plates};
-pub use pose::{ARRANGE_GAP_MM, PrintPose, arrange};
+pub use plates::{COLOR_NAMES, Placement, color_text, parse_color, plates};
+pub use pose::{ARRANGE_GAP_MM, PrintPose, arrange, turn_to_fit};
 pub use values::{Value, ValueStatus, Values};
 
 /// Longest time limit of a job: one day (AG-HD-01).

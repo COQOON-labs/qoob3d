@@ -32,11 +32,22 @@ const EXAMPLES: [(&str, &[u8]); 6] = [
     ),
 ];
 
-/// Creates the skeleton in `dir`.
+/// `qoob3d init <DIR>`: creates the skeleton and says so on stdout.
+///
+/// # Errors
+/// As [`create`].
+pub fn run(dir: &Path) -> anyhow::Result<()> {
+    create(dir)?;
+    println!("created a QOOB3D project in {}", dir.display());
+    Ok(())
+}
+
+/// Creates the skeleton in `dir` and prints nothing (the MCP server calls
+/// it, and its stdout carries protocol messages only).
 ///
 /// # Errors
 /// `dir` already has `qoob3d.toml`, or a folder or file cannot be written.
-pub fn run(dir: &Path) -> anyhow::Result<()> {
+pub fn create(dir: &Path) -> anyhow::Result<()> {
     let config = dir.join(layout::CONFIG_FILE);
     if config.exists() {
         bail!("{} already is a QOOB3D project (qoob3d.toml exists)", dir.display());
@@ -74,7 +85,5 @@ pub fn run(dir: &Path) -> anyhow::Result<()> {
             lines.push('\n');
         }
     }
-    std::fs::write(&ignore, lines).with_context(|| format!("writing {}", ignore.display()))?;
-    println!("created a QOOB3D project in {}", dir.display());
-    Ok(())
+    std::fs::write(&ignore, lines).with_context(|| format!("writing {}", ignore.display()))
 }

@@ -436,6 +436,125 @@ fn ag_sc_34_mesh_report_tells_what_a_slicer_finds() {
     assert_rel(printed(&out, 3), 1000.0, 1e-5, "mesh volume");
 }
 
+// AG-SC-39: thin_walls. The wall behind a surface point is the way along
+// the inward normal to the far side of the body.
+
+#[test]
+fn ag_sc_39_thin_walls_finds_the_fin_and_not_the_block() {
+    // A block 20 x 20 x 10 with a fin 0.3 thick, 10 long and 5 high on top.
+    let out = run_ok(
+        "let s = union([box(20, 20, 10), box(0.3, 10, 5).move(0, 0, 10)]);\n\
+         let t = thin_walls(s, 0.4);\nprint(t.area);\nprint(t.thinnest);\n\
+         print(t.at[2] > 10.0);\nprint(t.bbox.min[2] > 10.0);\nprint(t.bbox.size[0]);\n\
+         let wide = thin_walls(s, 0.2);\nprint(wide.area);\nprint(wide.thinnest);\n\
+         print(wide.bbox == ());",
+    );
+    // Both big faces of the fin, 10 x 5 each; its narrow faces have 10 mm
+    // or the whole block behind them.
+    assert_rel(printed(&out, 0), 100.0, 1e-6, "thin area: both faces of the fin");
+    assert_rel(printed(&out, 1), 0.3, 1e-6, "the thinnest wall");
+    assert_eq!(out.printed[2..4], ["true", "true"], "the thin place is on the fin");
+    assert_rel(printed(&out, 4), 0.3, 1e-6, "the box of the thin places spans the fin");
+    // Nothing is thinner than 0.2: no area, no box, the same thinnest wall.
+    assert!(printed(&out, 5).abs() < 1e-9, "no area below 0.2 mm: {:?}", out.printed);
+    assert_rel(printed(&out, 6), 0.3, 1e-6, "the thinnest wall does not depend on the limit");
+    assert_eq!(out.printed[7], "true");
+}
+
+#[test]
+fn ag_sc_39_thin_walls_measures_a_shelled_box_and_rejects_a_bad_limit() {
+    // Walls and floor 0.5 thick: nothing below 0.4, everything below 0.6
+    // except the rim (its wall is the 19.5 mm below it).
+    let shell = "let s = box(20, 20, 20) - box(19, 19, 20).move(0, 0, 0.5);";
+    let out = run_ok(&format!(
+        "{shell}\nprint(thin_walls(s, 0.4).area);\nprint(thin_walls(s, 0.4).thinnest);\n\
+         print(thin_walls(s, 0.6).area);"
+    ));
+    assert!(printed(&out, 0).abs() < 1e-9, "0.5 mm walls pass 0.4: {:?}", out.printed);
+    assert_rel(printed(&out, 1), 0.5, 1e-6, "the wall of the shell");
+    // Outside: four walls 20 x 20 and the bottom; inside: four walls
+    // 19 x 19.5 and the floor 19 x 19. Corner strips look into the
+    // neighbouring wall, which is thicker than the limit along that ray.
+    let all = 5.0 * 400.0 + 4.0 * 19.0 * 19.5 + 361.0;
+    let thin = printed(&out, 2);
+    assert!(thin > 0.9 * all && thin <= all + 1e-6, "thin area {thin} of {all}");
+    for bad in ["0", "-1", "parse_float(\"NaN\")"] {
+        match run_err(&format!("{shell}\nthin_walls(s, {bad});")) {
+            ScriptError::Runtime { line, .. } => assert_eq!(line, 2, "limit {bad}"),
+            other => panic!("limit {bad}: {other:?}"),
+        }
+    }
+}
+
+// AG-SC-40: the strip beside a sharp edge and the worst places.
+
+#[test]
+fn ag_sc_40_thin_walls_lists_the_worst_places_thinnest_first() {
+    // Two fins on a block, 10 x 5 each: 0.3 mm thick at x = 10, 0.2 at x = -10.
+    let out = run_ok(
+        "let s = union([box(40, 10, 10), box(0.3, 10, 5).move(10, 0, 10),\n\
+           box(0.2, 10, 5).move(-10, 0, 10)]);\n\
+         let t = thin_walls(s, 0.4);\nprint(t.worst.len());\n\
+         for w in t.worst { print(w.thickness); print(w.area); print(w.at[0]); \
+           print(w.bbox.size[0]); print(w.bbox.min[2] > 10.0); }\n\
+         print(t.area);\nprint(thin_walls(box(10, 10, 10), 0.4).worst.len());",
+    );
+    assert_eq!(out.printed[0], "2", "one place per fin: {:?}", out.printed);
+    for (first, wall, x) in [(1, 0.2, -10.0), (6, 0.3, 10.0)] {
+        assert_rel(printed(&out, first), wall, 1e-6, "the wall of the fin");
+        assert_rel(printed(&out, first + 1), 100.0, 1e-6, "both faces of one fin");
+        let at = printed(&out, first + 2);
+        assert!((at - x).abs() <= wall / 2.0 + 1e-6, "measured on the fin at {x}: {at}");
+        assert_rel(printed(&out, first + 3), wall, 1e-6, "the box spans the fin");
+        assert_eq!(out.printed[first + 4], "true", "the place is on the fin");
+    }
+    assert_rel(printed(&out, 11), 200.0, 1e-6, "the places together are the thin area");
+    assert_eq!(out.printed[12], "0", "nothing thin, no place");
+}
+
+#[test]
+fn ag_sc_40_the_edge_option_leaves_out_the_strip_beside_a_sharp_edge() {
+    // A lens: what two cylinders of radius 20, 38 apart, share. It is 2 mm
+    // thick in the middle, 12.5 wide and ends in two sharp edges of 36°;
+    // its wall is below 1 mm in the last 1.8 mm before each edge.
+    let lens = "let s = common(cylinder(40, 10), cylinder(40, 10).move(38, 0, 0));";
+    let out = run_ok(&format!(
+        "{lens}\nlet all = thin_walls(s, 1.0);\nprint(all.area);\nprint(all.worst.len());\n\
+         let none = thin_walls(s, 1.0, #{{ edge: 3.0 }});\nprint(none.area);\n\
+         print(none.worst.len());\nprint(none.bbox == ());\nprint(none.thinnest);\n\
+         print(thin_walls(s, 1.0, #{{ edge: 0 }}) == all);\n\
+         print(thin_walls(s, 1.0, #{{}}) == all);\n\
+         let fin = union([box(20, 20, 10), box(0.3, 10, 5).move(0, 0, 10)]);\n\
+         print(thin_walls(fin, 0.4, #{{ edge: 5.0 }}).area);"
+    ));
+    // Both sides of both tips, 10 high: at most 4 strips 1.8 mm wide (a bit
+    // more along the arc), at least half of that at the sampled points.
+    let thin = printed(&out, 0);
+    assert!((36.0..=80.0).contains(&thin), "the tips are thin: {:?}", out.printed);
+    assert_eq!(out.printed[1], "2", "one place per tip");
+    // 3 mm before the edge the lens is 1.47 mm thick: nothing left.
+    assert!(printed(&out, 2).abs() < 1e-9, "nothing thin beyond 3 mm: {:?}", out.printed);
+    assert_eq!(out.printed[3..5], ["0", "true"]);
+    let least = printed(&out, 5);
+    assert!((1.0..=2.0).contains(&least), "the thinnest wall measured: {least}");
+    assert_eq!(out.printed[6..8], ["true", "true"], "no strip is the measure of AG-SC-39");
+    // A wall with parallel faces has no sharp edge behind it: the fin stays.
+    assert_rel(printed(&out, 8), 100.0, 1e-6, "the fin, whatever the strip");
+    for (bad, message) in [
+        ("#{ edge: -1 }", "edge"),
+        ("#{ edge: \"a\" }", "edge"),
+        ("#{ strip: 1 }", "unknown option \"strip\"; known: edge"),
+    ] {
+        match run_err(&format!("{lens}\nthin_walls(s, 1.0, {bad});")) {
+            ScriptError::Runtime { line, message: text, .. } => {
+                assert_eq!(line, 2, "{bad}");
+                assert!(text.contains(message), "{bad}: {text}");
+            }
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn ag_pj_06_the_pose_option_declares_how_a_part_is_printed() {
     use qoob3d_core::project::PrintPose;
@@ -506,6 +625,177 @@ fn ag_pj_07_color_and_print_with_declare_the_filament_and_the_object_of_a_part()
     }
 }
 
+/// AG-KT-01: the part option `kit` puts a part into one kit or several; a
+/// mirror image is in the kits of its original.
+#[test]
+fn ag_kt_01_kit_puts_a_part_into_kits() {
+    use qoob3d_kernel::script::PartMode;
+    let declare = |source: &str| {
+        let options = RunOptions { parts: PartMode::Declare, ..RunOptions::default() };
+        run(source, &options)
+    };
+    let out = declare(
+        "part(\"Hull\", #{ kit: \"MAI\" }, |deps| box(1, 1, 1));\n\
+         part(\"Mast\", #{ kit: [\"MAI\", \"Quinam\"], mirror: \"xz\" }, |deps| box(1, 1, 1));\n\
+         part(\"Loose\", #{}, |deps| box(1, 1, 1));",
+    )
+    .expect("declarations");
+    let kits: Vec<(&str, Vec<String>)> =
+        out.parts.iter().map(|p| (p.name.as_str(), p.kits.clone())).collect();
+    let owned = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        kits,
+        [
+            ("Hull", owned(&["MAI"])),
+            ("Mast", owned(&["MAI", "Quinam"])),
+            ("Mast_mirror", owned(&["MAI", "Quinam"])),
+            ("Loose", Vec::new()),
+        ]
+    );
+    for bad in ["#{ kit: 1 }", "#{ kit: \"\" }", "#{ kit: [] }", "#{ kit: [\"A\", 2] }"] {
+        let e = declare(&format!("part(\"A\", {bad}, |deps| box(1, 1, 1));")).expect_err(bad);
+        assert!(e.to_string().contains("kit must be a kit name or an array of them"), "{bad}: {e}");
+    }
+}
+
+/// AG-PJ-10: a colour with an opacity declares a translucent material.
+#[test]
+fn ag_pj_10_a_color_with_an_opacity_declares_a_translucent_part() {
+    use qoob3d_kernel::script::PartMode;
+    let declare = |source: &str| {
+        let options = RunOptions { parts: PartMode::Declare, ..RunOptions::default() };
+        run(source, &options)
+    };
+    let out = declare(
+        "part(\"Glass\", #{ color: \"#303a4280\" }, |deps| box(1, 1, 1));\n\
+         part(\"Solid\", #{ color: \"#303A42FF\" }, |deps| box(1, 1, 1));\n\
+         part(\"Pane\", #{ color: \"clear\" }, |deps| box(1, 1, 1));",
+    )
+    .expect("declarations");
+    assert_eq!(out.parts[0].color.as_deref(), Some("#303A4280"), "stored in upper case");
+    assert_eq!(out.parts[1].color.as_deref(), Some("#303A42"), "opaque has six digits");
+    assert_eq!(out.parts[2].color.as_deref(), Some("#FFFFFF40"), "glass without a colour");
+    for (bad, message) in [
+        ("#{ color: \"#303A4200\" }", "opacity 00"),
+        ("#{ color: \"#303A428\" }", "\"#RRGGBBAA\""),
+        ("#{ color: \"glass\" }", "teal, aqua, clear"),
+    ] {
+        let e = declare(&format!("part(\"A\", {bad}, |deps| box(1, 1, 1));")).expect_err(bad);
+        assert!(e.to_string().contains(message), "{bad}: {e}");
+    }
+}
+
+// AG-PJ-08: the part option `mirror` declares the counterpart of a part.
+
+/// A davit on the port side: 10 x 20 x 30 at x 0..10, y 5..25.
+const DAVIT: &str = "box(10, 20, 30).move(5, 15, 0)";
+
+#[test]
+fn ag_pj_08_mirror_declares_the_counterpart_as_a_part_of_its_own() {
+    use qoob3d_core::project::PrintPose;
+    use qoob3d_kernel::script::PartMode;
+    let declare = |source: &str| {
+        let options = RunOptions { parts: PartMode::Declare, ..RunOptions::default() };
+        run(source, &options)
+    };
+    let out = declare(&format!(
+        "part(\"Davit\", #{{ mirror: \"xz\", color: \"orange\", print_with: \"Deck\",\n\
+           pose: #{{ rotate: [[\"x\", 90], [\"y\", 30], [[0, 0, 1], 10]], count: 2 }} }}, \
+           |deps| {DAVIT});\n\
+         part(\"Crane\", #{{ depends: [\"Davit\"], \
+           mirror: #{{ plane: \"yz\", name: \"Crane SB\" }} }}, |deps| {DAVIT});\n\
+         part(\"Plain\", #{{}}, |deps| {DAVIT});"
+    ))
+    .expect("declarations");
+    let names: Vec<&str> = out.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Davit", "Davit_mirror", "Crane", "Crane SB", "Plain"]);
+    // The counterpart is made from its original and from nothing else.
+    assert_eq!(out.parts[1].depends, ["Davit"]);
+    assert_eq!(out.parts[3].depends, ["Crane"]);
+    assert_eq!(out.parts[2].depends, ["Davit"], "the original keeps its own");
+    // It has the colour and the host of its original, and lies on the bed
+    // as its mirror image: a turn about an axis in the mirror plane (x, z)
+    // runs the other way, about the axis across it (y) the same way.
+    assert_eq!(out.parts[1].color.as_deref(), Some("#FFA500"));
+    assert_eq!(out.parts[1].print_with.as_deref(), Some("Deck"));
+    assert_eq!(
+        out.parts[0].print,
+        Some(PrintPose {
+            rotate: vec![([1.0, 0.0, 0.0], 90.0), ([0.0, 1.0, 0.0], 30.0), ([0.0, 0.0, 1.0], 10.0)],
+            count: 2
+        })
+    );
+    let mirrored = out.parts[1].print.clone().expect("the pose of the counterpart");
+    assert_eq!(mirrored.count, 2);
+    // A turn by a about the axis n is the turn by -a about -n.
+    let turn = |(axis, deg): &([f64; 3], f64)| axis.map(|c| c * deg);
+    let turns: Vec<[f64; 3]> = mirrored.rotate.iter().map(turn).collect();
+    assert_eq!(turns, [[-90.0, 0.0, 0.0], [0.0, 30.0, 0.0], [0.0, 0.0, -10.0]]);
+    assert_eq!((out.parts[3].print.clone(), out.parts[3].color.clone()), (None, None));
+
+    for (bad, message) in [
+        ("#{ mirror: \"x\" }", "mirror must be \"xy\", \"xz\" or \"yz\""),
+        ("#{ mirror: 1 }", "mirror must be \"xy\", \"xz\" or \"yz\""),
+        ("#{ mirror: #{ name: \"B\" } }", "mirror must be \"xy\", \"xz\" or \"yz\""),
+        ("#{ mirror: #{ plane: \"xz\", name: \"A\" } }", "name must be another name"),
+        ("#{ mirror: #{ plane: \"xz\", name: \"\" } }", "name must be another name"),
+        ("#{ mirror: #{ plane: \"xz\", side: 1 } }", "unknown key \"side\""),
+    ] {
+        let e = declare(&format!("part(\"A\", {bad}, |deps| box(1, 1, 1));")).expect_err(bad);
+        assert!(e.to_string().contains(message), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn ag_pj_08_the_counterpart_is_the_mirror_image_of_its_original() {
+    use qoob3d_kernel::script::PartMode;
+    // A davit with a foot towards +x, so the mirror image differs from it.
+    let davit = format!("{DAVIT} + box(4, 4, 2).move(12, 23, 0)");
+    let source = format!(
+        "part(\"Davit\", #{{ mirror: \"xz\" }}, |deps| {davit});\n\
+         part(\"Both\", #{{ depends: [\"Davit\", \"Davit_mirror\"] }}, \
+           |deps| group([deps[\"Davit\"], deps[\"Davit_mirror\"]]));"
+    );
+    // A plain run builds both, and later parts can depend on the counterpart.
+    let out = run_ok(&source);
+    let volume = 10.0 * 20.0 * 30.0 + 4.0 * 4.0 * 2.0;
+    assert_bbox(shape(&out, "Davit"), [0.0, 5.0, 0.0], [14.0, 25.0, 30.0], "the original");
+    assert_bbox(shape(&out, "Davit_mirror"), [0.0, -25.0, 0.0], [14.0, -5.0, 30.0], "mirrored");
+    assert_rel(shape(&out, "Davit_mirror").volume(), volume, VOL, "the same volume");
+    assert!(
+        shape(&out, "Davit_mirror").is_valid() && shape(&out, "Davit_mirror").solid_count() == 1
+    );
+    assert_bbox(shape(&out, "Both"), [0.0, -25.0, 0.0], [14.0, 25.0, 30.0], "both sides");
+    // The foot is at y -25..-21 now, not at -9..-5: a mirror image, no move.
+    let probe = run_ok("show(box(4, 4, 2).move(12, -23, 0), \"probe\");");
+    let (shared, _) =
+        qoob3d_kernel::script::common(shape(&out, "Davit_mirror"), shape(&probe, "probe"))
+            .expect("common");
+    assert_rel(shared, 32.0, VOL, "where the mirrored foot is");
+
+    // A worker builds the counterpart alone, from the BREP of its original:
+    // the closure does not run again (it would fail here).
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("script-robust");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let brep = folder.join("davit.brep");
+    shape(&out, "Davit").write_brep(&brep).expect("write brep");
+    let alone = "part(\"Davit\", #{ mirror: \"xz\" }, |deps| throw \"not again\");";
+    let one = |name: &str, deps: &[(&str, &Path)]| {
+        let deps = deps.iter().map(|(n, p)| ((*n).to_owned(), p.to_path_buf())).collect();
+        let parts = PartMode::One { name: name.to_owned(), deps };
+        run(alone, &RunOptions { parts, ..RunOptions::default() })
+    };
+    let built = one("Davit_mirror", &[("Davit", &brep)]).expect("the counterpart alone");
+    assert_eq!(built.shapes.len(), 1, "only the counterpart");
+    assert_bbox(shape(&built, "Davit_mirror"), [0.0, -25.0, 0.0], [14.0, -5.0, 30.0], "alone");
+    assert_rel(shape(&built, "Davit_mirror").volume(), volume, VOL, "the same volume");
+    // Without the original's BREP it says what is missing.
+    let missing = one("Davit_mirror", &[]).expect_err("no original");
+    assert!(missing.to_string().contains("\"Davit\" was not built"), "{missing}");
+    // The original alone is built by its closure, as ever.
+    assert!(one("Davit", &[]).expect_err("the closure").to_string().contains("not again"));
+}
+
 #[test]
 fn ag_sc_22_a_face_a_few_nanometres_above_the_lowest_point_still_lies_on_the_bed() {
     // Finding 1.9: the cut face of the bow pieces lay 20 nm above the lowest
@@ -519,4 +809,197 @@ fn ag_sc_22_a_face_a_few_nanometres_above_the_lowest_point_still_lies_on_the_bed
     assert_rel(printed(&out, 0), 400.0, 1e-5, "bed area");
     assert_rel(printed(&out, 1), 400.0, 1e-5, "bottom() faces");
     assert!(printed(&out, 2) >= 4.0, "bottom() edges: {:?}", out.printed);
+}
+
+// AG-PJ-09 and AG-SC-41: the faces of a part that are seen, and how its
+// surface prints.
+
+/// A ramp on the bed: 100 long in x, 20 wide (y from -20 to 0), rising by
+/// 10° to 17.633 mm at x = 100. Its slope has 20 · 100 / cos 10° mm².
+const RAMP: &str = "extrude(polygon([[0, 0], [100, 0], [100, 17.632698]]), 20).rotate(\"x\", 90)";
+const RAMP_SLOPE: f64 = 2030.853;
+
+#[test]
+fn ag_pj_09_visible_and_hidden_declare_the_faces_that_are_seen() {
+    use qoob3d_core::project::{FaceRule, Faces};
+    use qoob3d_kernel::script::PartMode;
+    let declare = |source: &str| {
+        let options = RunOptions { parts: PartMode::Declare, ..RunOptions::default() };
+        run(source, &options)
+    };
+    let out = declare(
+        "part(\"Hull\", #{ mirror: \"xz\",\n\
+           visible: [#{ facing: \"-z\", within: 80 }, #{ box: [[10, 30, 5], [0, 2, 0]] },\n\
+                     #{ facing: [0, 3, 4], box: [[0, 0, 0], [1, 1, 1]] }],\n\
+           hidden: #{ facing: \"+y\" } }, |deps| box(1, 1, 1));\n\
+         part(\"Deck\", #{ visible: \"all\" }, |deps| box(1, 1, 1));\n\
+         part(\"Plain\", #{}, |deps| box(1, 1, 1));",
+    )
+    .expect("declarations");
+    let rule = |facing, within_deg, bounds| FaceRule { facing, within_deg, bounds };
+    assert_eq!(
+        out.parts[0].faces,
+        Faces {
+            visible: vec![
+                rule(Some([0.0, 0.0, -1.0]), 80.0, None),
+                // The corners of a box in any order.
+                rule(None, 45.0, Some([[0.0, 2.0, 0.0], [10.0, 30.0, 5.0]])),
+                rule(Some([0.0, 0.6, 0.8]), 45.0, Some([[0.0; 3], [1.0; 3]])),
+            ],
+            hidden: vec![rule(Some([0.0, 1.0, 0.0]), 45.0, None)],
+        }
+    );
+    // The counterpart across the xz plane shows the mirrored faces.
+    assert_eq!(out.parts[1].name, "Hull_mirror");
+    assert_eq!(out.parts[1].faces, out.parts[0].faces.mirrored([0.0, 1.0, 0.0]));
+    assert_eq!(out.parts[1].faces.hidden[0].facing, Some([0.0, -1.0, 0.0]));
+    assert_eq!(out.parts[2].faces, Faces { visible: vec![FaceRule::all()], hidden: Vec::new() });
+    assert!(!out.parts[3].faces.is_declared());
+
+    for (bad, message) in [
+        ("#{ visible: 1 }", "visible must be \"all\" or rules like"),
+        ("#{ visible: \"some\" }", "visible must be \"all\" or rules like"),
+        ("#{ visible: #{} }", "a rule needs facing or box"),
+        ("#{ hidden: [#{ facing: \"up\" }] }", "hidden: facing must be \"+x\""),
+        ("#{ visible: #{ facing: \"+z\", angle: 3 } }", "unknown key \"angle\""),
+        ("#{ visible: #{ facing: \"+z\", within: 0 } }", "within must be degrees from 0 to 180"),
+        ("#{ visible: #{ box: [[0, 0, 0], [1, 1, 1]], within: 20 } }", "within needs facing"),
+        ("#{ visible: #{ box: [[0, 0, 0]] } }", "box must be two corners"),
+        ("#{ visible: #{ facing: [0, 0, 0] } }", "axis must not be [0, 0, 0]"),
+    ] {
+        let e = declare(&format!("part(\"A\", {bad}, |deps| box(1, 1, 1));")).expect_err(bad);
+        assert!(e.to_string().contains(message), "{bad}: {e}");
+        assert!(e.to_string().contains("part \"A\"") || message.starts_with("axis"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn ag_sc_41_print_report_tells_how_the_surface_of_a_shape_prints() {
+    let out = run_ok(&format!(
+        "let ramp = {RAMP};\n\
+         let r = print_report(ramp);\n\
+         print(r.surface.stepped_mm2); print(r.surface.widest_step.width_mm);\n\
+         print(r.surface.widest_step.slope_deg); print(r.surface.bed_mm2); print(r.layers);\n\
+         print(r.height_mm); print(r.contact.size_mm[1]); print(r.slender);\n\
+         print(r.surface.overhang_mm2); print(r.starts.count);\n\
+         print(r.visible == ()); print(r.surface.total_mm2);\n\
+         // Upside down the slope looks down at 10°: all of it needs support.\n\
+         let r = print_report(ramp, #{{ rotate: [\"x\", 180] }});\n\
+         print(r.surface.overhang_mm2); print(r.surface.stepped_mm2); print(r.surface.top_mm2);\n\
+         // Layers of 0.05 mm step back by 0.05 / tan 10° = 0.284 mm: no terraces.\n\
+         print(print_report(ramp, #{{ layer: 0.05 }}).surface.stepped_mm2);\n\
+         print(print_report(ramp, #{{ step: 1.2 }}).surface.stepped_mm2);\n\
+         // The slope is what is seen; turned by 10° about y it is level.\n\
+         let seen = #{{ facing: \"+z\", within: 30 }};\n\
+         print(print_report(ramp, #{{ visible: seen }}).visible.stepped_mm2);\n\
+         let r = print_report(ramp, #{{ visible: seen, rotate: [\"y\", 10] }});\n\
+         print(r.visible.top_mm2); print(r.visible.stepped_mm2); print(r.visible.total_mm2);"
+    ));
+    assert_rel(printed(&out, 0), RAMP_SLOPE, 1e-5, "the slope is stepped");
+    assert_rel(printed(&out, 1), 1.1343, 1e-4, "0.2 / tan 10°");
+    assert_rel(printed(&out, 2), 10.0, 1e-5, "slope");
+    assert_rel(printed(&out, 3), 2000.0, 1e-6, "bed");
+    assert_eq!(out.printed[4], "89", "17.633 mm in layers of 0.2 mm");
+    assert_rel(printed(&out, 5), 17.6327, 1e-5, "height");
+    assert_rel(printed(&out, 6), 20.0, 1e-6, "contact in y");
+    assert_rel(printed(&out, 7), 17.6327 / 20.0, 1e-4, "height by the shorter side");
+    assert_eq!(&out.printed[8..11], ["0.0", "0", "true"], "no overhang, no start, nothing visible");
+    // Bed, slope, back wall 20 · h and two sides of 100 · h / 2.
+    assert_rel(printed(&out, 11), 2000.0 + RAMP_SLOPE + 120.0 * 17.632_698, 1e-5, "total");
+    assert_rel(printed(&out, 12), RAMP_SLOPE, 1e-5, "upside down: overhang");
+    assert_eq!(out.printed[13], "0.0", "upside down: no steps");
+    assert_rel(printed(&out, 14), 2000.0, 1e-6, "upside down: the base is the top");
+    assert_eq!(&out.printed[15..17], ["0.0", "0.0"], "fine layers, or a lax limit");
+    assert_rel(printed(&out, 17), RAMP_SLOPE, 1e-5, "the visible slope is stepped");
+    assert_rel(printed(&out, 18), RAMP_SLOPE, 1e-5, "turned it is a level top");
+    assert_eq!(out.printed[19], "0.0");
+    assert_rel(printed(&out, 20), RAMP_SLOPE, 1e-5, "what is seen stays the same");
+
+    for (bad, message) in [
+        ("#{ layers: 0.2 }", "unknown option \"layers\"; known: layer, overhang, step, rotate"),
+        ("#{ layer: 0 }", "layer must be a positive number"),
+        ("#{ step: -1 }", "step must be a positive number"),
+        ("#{ overhang: 91 }", "overhang must be degrees from 0 to 90"),
+        ("#{ rotate: \"x\" }", "rotate must be [axis, degrees] or a list of them"),
+        ("#{ visible: #{} }", "print_report: visible"),
+    ] {
+        let e = run_err(&format!("print_report(box(1, 1, 1), {bad});"));
+        assert!(e.to_string().contains(message), "{bad}: {e}");
+    }
+}
+
+/// A part named as a string is measured as it is declared: in its print
+/// pose, with its visible faces. So a check follows the part file.
+#[test]
+fn ag_sc_41_print_report_of_a_part_takes_its_pose_and_its_visible_faces() {
+    use qoob3d_core::project::{FaceRule, Faces, PrintPose};
+    use qoob3d_kernel::script::{CheckOptions, DeclaredPart};
+    let part = format!(
+        "part(\"Ramp\", #{{ pose: #{{ rotate: [\"y\", 10] }},\n\
+           visible: #{{ facing: \"+z\", within: 30 }} }}, |deps| {RAMP});\n"
+    );
+    let asks = "let r = print_report(\"Ramp\");\n\
+         print(r.visible.top_mm2); print(r.visible.stepped_mm2); print(r.surface.bed_mm2);\n\
+         // What if it is printed as it is modelled?\n\
+         let r = print_report(\"Ramp\", #{ rotate: [\"z\", 0] });\n\
+         print(r.visible.stepped_mm2); print(r.surface.bed_mm2);\n\
+         print(print_report(\"Ramp\", #{ hidden: \"all\" }).visible.total_mm2);";
+    let expected = |out: &RunOutput| {
+        assert_rel(printed(out, 0), RAMP_SLOPE, 1e-5, "in its pose the slope is a level top");
+        assert_eq!(&out.printed[1..3], ["0.0", "0.0"], "no steps; it stands on an edge");
+        assert_rel(printed(out, 3), RAMP_SLOPE, 1e-5, "as modelled the slope is stepped");
+        assert_rel(printed(out, 4), 2000.0, 1e-6, "as modelled it lies on its base");
+        assert_eq!(out.printed[5], "0.0", "the option replaces the declared faces");
+    };
+    // In one run with the part.
+    let out = run_ok(&format!("{part}{asks}"));
+    expected(&out);
+
+    // In a check of a project: the part comes from its BREP file, its
+    // declaration from the caller.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("script-robust");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let brep = folder.join("ramp.brep");
+    shape(&out, "Ramp").write_brep(&brep).expect("write brep");
+    let declared = DeclaredPart {
+        name: "Ramp".to_owned(),
+        depends: Vec::new(),
+        print: Some(PrintPose { rotate: vec![([0.0, 1.0, 0.0], 10.0)], count: 1 }),
+        color: None,
+        print_with: None,
+        kits: Vec::new(),
+        faces: Faces {
+            visible: vec![FaceRule {
+                facing: Some([0.0, 0.0, 1.0]),
+                within_deg: 30.0,
+                bounds: None,
+            }],
+            hidden: Vec::new(),
+        },
+    };
+    let check = CheckOptions {
+        built: [("Ramp".to_owned(), brep.clone())].into(),
+        declared: vec![declared],
+        only: None,
+    };
+    let source = format!(
+        "check(\"finish\", || {{\n{asks}\n\
+           expect(print_report(\"Ramp\").visible.stepped_mm2 == 0.0, \"the slope has no steps\");\n\
+         }});"
+    );
+    let out = run(&source, &RunOptions { check, ..RunOptions::default() }).expect("the check");
+    expected(&out);
+    assert!(out.checks[0].passed(), "{:?}", out.checks[0]);
+    assert!(out.checks[0].parts_read.contains(&"Ramp".to_owned()), "the check read the part");
+
+    // Without a declaration the part is measured as it stands.
+    let check =
+        CheckOptions { built: [("Ramp".to_owned(), brep)].into(), ..CheckOptions::default() };
+    let bare =
+        "let r = print_report(\"Ramp\"); print(r.surface.stepped_mm2); print(r.visible == ());";
+    let out = run(bare, &RunOptions { check, ..RunOptions::default() }).expect("as it stands");
+    assert_rel(printed(&out, 0), RAMP_SLOPE, 1e-5, "as it stands");
+    assert_eq!(out.printed[1], "true");
+    let e = run_err("print_report(\"Nothing\");");
+    assert!(e.to_string().contains("part \"Nothing\" is not built and current"), "{e}");
 }

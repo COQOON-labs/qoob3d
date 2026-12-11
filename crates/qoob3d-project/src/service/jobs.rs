@@ -118,6 +118,22 @@ impl Job {
     pub(crate) fn key(&self, part: &str) -> Option<String> {
         self.results.get(part)?["key"].as_str().map(str::to_owned)
     }
+
+    /// The parts of the job, by name.
+    pub(crate) fn parts(&self) -> Vec<String> {
+        self.results.keys().cloned().collect()
+    }
+
+    /// The box `(min, max)` of a built part.
+    pub(crate) fn bounds(&self, part: &str) -> Option<([f64; 3], [f64; 3])> {
+        let bbox = &self.results.get(part)?["bbox"];
+        let corner = |key: &str| -> Option<[f64; 3]> {
+            let numbers: Vec<f64> =
+                bbox[key].as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
+            numbers.try_into().ok().filter(|c: &[f64; 3]| c.iter().all(|v| v.is_finite()))
+        };
+        Some((corner("min")?, corner("max")?))
+    }
 }
 
 /// How one part of a job ended.

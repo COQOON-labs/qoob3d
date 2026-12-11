@@ -9,6 +9,9 @@
 //!   prints inside its host as one object with several filaments. A plate
 //!   holds objects that need the same filaments, so only the plates of
 //!   multi-colour objects change filaments.
+//!
+//! An object too long for the bed is turned about Z until it lies on it
+//! (AG-SV-11) and has its plate for itself.
 
 use std::path::Path;
 
@@ -16,25 +19,26 @@ use qoob3d_core::TriMesh;
 use qoob3d_core::export::bambu::{self, PRESETS, Presets, Project, ProjectObject, ProjectPart};
 use qoob3d_core::fs::write_atomic;
 use qoob3d_core::printer::{DEFAULT_PRINTER_ID, PrinterProfile};
-use qoob3d_core::project::{Placement, PrintPose, plates};
+use qoob3d_core::project::{ARRANGE_GAP_MM, Placement, PrintPose, plates, turn_to_fit};
 use serde_json::{Value, json};
 
 use super::mesh_detail;
 
 /// The colour of parts that declare none: a light grey.
-const UNDECLARED_COLOR: [u8; 3] = [0xC8, 0xC8, 0xC8];
+const UNDECLARED_COLOR: [u8; 4] = [0xC8, 0xC8, 0xC8, 0xFF];
 
 /// One exported part with what it declares for printing.
-pub(super) struct Part {
-    pub(super) name: String,
-    pub(super) mesh: TriMesh,
-    pub(super) pose: Option<PrintPose>,
-    pub(super) color: Option<[u8; 3]>,
-    pub(super) print_with: Option<String>,
+pub(crate) struct Part {
+    pub(crate) name: String,
+    pub(crate) mesh: TriMesh,
+    pub(crate) pose: Option<PrintPose>,
+    /// sRGB and opacity; not opaque is a translucent filament (AG-SV-13).
+    pub(crate) color: Option<[u8; 4]>,
+    pub(crate) print_with: Option<String>,
 }
 
 /// Why a project was not written.
-pub(super) enum Refused {
+pub(crate) enum Refused {
     /// The request does not make a project; the message says why.
     Request(String),
     Io(String),
@@ -42,7 +46,7 @@ pub(super) enum Refused {
 
 /// The printer a project is laid out for: bed, height and the names of
 /// its presets in the slicer.
-pub(super) struct Printer {
+pub(crate) struct Printer {
     bed: [f32; 2],
     /// The zone at the bed's front left corner that must stay empty.
     corner: [f32; 2],
@@ -52,7 +56,7 @@ pub(super) struct Printer {
 
 /// The printer `id` (default: the default printer of the database). Only
 /// printers whose presets are known can carry a project.
-pub(super) fn printer(id: Option<&str>) -> Result<Printer, String> {
+pub(crate) fn printer(id: Option<&str>) -> Result<Printer, String> {
     let id = id.unwrap_or(DEFAULT_PRINTER_ID);
     if let (Some(profile), Some(presets)) = (PrinterProfile::by_id(id), Presets::by_id(id)) {
         // The exclusion zones of these printers are boxes at the origin.
@@ -66,22 +70,36 @@ pub(super) fn printer(id: Option<&str>) -> Result<Printer, String> {
 }
 
 /// One object before it is placed: posed meshes with their filaments.
-struct Posed {
-    name: String,
+pub(crate) struct Posed {
+    pub(crate) name: String,
     /// (part name, mesh, filament from 1)
-    meshes: Vec<(String, TriMesh, usize)>,
-    footprint: [f32; 2],
+    pub(crate) meshes: Vec<(String, TriMesh, usize)>,
+    pub(crate) footprint: [f32; 2],
+    /// Degrees it was turned about Z to lie on the bed (AG-SV-11).
+    pub(crate) turned: Option<f64>,
 }
 
-/// Writes `parts` as a Bambu Studio project to `out`; what the file holds.
-pub(super) fn export(
-    parts: &[Part],
-    multicolor: bool,
-    printer: &Printer,
-    out: &Path,
-) -> Result<Value, Refused> {
+/// A kit laid out on plates, before anything is written: the filament
+/// slot of every part (from 1), the filament colours, and the objects with
+/// their places. `kit_report` reads the plates from it (AG-KT-02).
+pub(crate) struct Plan {
+    pub(crate) slots: Vec<usize>,
+    pub(crate) filaments: Vec<[u8; 4]>,
+    pub(crate) objects: Vec<Posed>,
+    pub(crate) placed: Vec<Placement>,
+}
+
+impl Plan {
+    /// How many plates the objects take.
+    pub(crate) fn plates(&self) -> usize {
+        self.placed.iter().map(|p| p.plate + 1).max().unwrap_or(0)
+    }
+}
+
+/// Lays `parts` out on the plates of `printer`, as [`export`] writes them.
+pub(crate) fn plan(parts: &[Part], multicolor: bool, printer: &Printer) -> Result<Plan, Refused> {
     let bed = printer.bed;
-    let mut filaments: Vec<[u8; 3]> = Vec::new();
+    let mut filaments: Vec<[u8; 4]> = Vec::new();
     let slots: Vec<usize> = parts
         .iter()
         .map(|p| {
@@ -93,7 +111,8 @@ pub(super) fn export(
         })
         .collect();
 
-    let objects = if multicolor { together(parts, &slots)? } else { apart(parts, &slots) };
+    let objects =
+        if multicolor { together(parts, &slots, printer)? } else { apart(parts, &slots, printer) };
     let sizes: Vec<[f32; 2]> = objects.iter().map(|o| o.footprint).collect();
     // A plate holds objects that need the same filaments: no plate changes
     // filaments more often than its objects ask for.
@@ -110,8 +129,20 @@ pub(super) fn export(
             })
         })
         .collect();
-    let placed = plates(&sizes, &groups, bed, printer.corner);
+    let alone: Vec<bool> = objects.iter().map(|o| o.turned.is_some()).collect();
+    let placed = plates(&sizes, &groups, &alone, bed, printer.corner);
+    Ok(Plan { slots, filaments, objects, placed })
+}
 
+/// Writes `parts` as a Bambu Studio project to `out`; what the file holds.
+pub(super) fn export(
+    parts: &[Part],
+    multicolor: bool,
+    printer: &Printer,
+    out: &Path,
+) -> Result<Value, Refused> {
+    let bed = printer.bed;
+    let Plan { slots, filaments, objects, placed } = plan(parts, multicolor, printer)?;
     let project = Project {
         objects: objects
             .iter()
@@ -149,7 +180,7 @@ pub(super) fn export(
 struct Kit<'a> {
     parts: &'a [Part],
     slots: &'a [usize],
-    filaments: &'a [[u8; 3]],
+    filaments: &'a [[u8; 4]],
     objects: &'a [Posed],
     placed: &'a [Placement],
 }
@@ -176,18 +207,23 @@ fn report(kit: &Kit<'_>, multicolor: bool, printer: &Printer, out: &Path) -> Val
                 .collect();
             if !place.fits {
                 warnings.push(format!(
-                    "{} ({:.0} x {:.0} mm) is larger than the bed of {:.0} x {:.0} mm",
+                    "{} ({:.0} x {:.0} mm) is larger than the bed of {:.0} x {:.0} mm and \
+                     fits at no turn about Z",
                     o.name, o.footprint[0], o.footprint[1], bed[0], bed[1]
                 ));
             }
-            json!({
+            let mut detail = json!({
                 "object": o.name,
                 "plate": place.plate + 1,
                 "size": o.footprint,
                 "fits": place.fits,
                 "watertight": meshes.iter().all(|m| m["watertight"] == json!(true)),
                 "parts": meshes,
-            })
+            });
+            if let Some(deg) = o.turned {
+                detail["turned_deg"] = json!(deg);
+            }
+            detail
         })
         .collect();
     let plate_list: Vec<Value> = (0..plate_count)
@@ -210,7 +246,9 @@ fn report(kit: &Kit<'_>, multicolor: bool, printer: &Printer, out: &Path) -> Val
         .map(|(i, c)| {
             json!({
                 "filament": i + 1,
-                "color": format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
+                "color": qoob3d_core::project::color_text(*c),
+                "translucent": c[3] != u8::MAX,
+                "preset": printer.presets.filament_for(*c),
                 "parts": parts
                     .iter()
                     .zip(slots)
@@ -223,6 +261,7 @@ fn report(kit: &Kit<'_>, multicolor: bool, printer: &Printer, out: &Path) -> Val
     if parts.iter().any(|p| p.color.is_none()) {
         warnings.push("parts without color print in a light grey filament".to_owned());
     }
+    warnings.extend(translucent_warning(filaments, printer));
     json!({
         "file": out.file_name().map(|f| f.to_string_lossy().into_owned()),
         "slicer": "Bambu Studio",
@@ -241,6 +280,26 @@ fn report(kit: &Kit<'_>, multicolor: bool, printer: &Printer, out: &Path) -> Val
     })
 }
 
+/// The warning about the translucent ones of `filaments` (AG-SV-13): which
+/// material is translucent, the colour does not say.
+fn translucent_warning(filaments: &[[u8; 4]], printer: &Printer) -> Option<String> {
+    let clear: Vec<String> = filaments
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c[3] != u8::MAX)
+        .map(|(i, c)| format!("{} ({})", i + 1, qoob3d_core::project::color_text(*c)))
+        .collect();
+    (!clear.is_empty()).then(|| {
+        format!(
+            "filament {} is translucent and named as {}: choose the material you print it in \
+             (PETG, another PLA) in the slicer; how clear it gets depends on walls, infill and \
+             layer height, not on the opacity of the colour",
+            clear.join(", "),
+            printer.presets.translucent_name()
+        )
+    })
+}
+
 fn footprint(meshes: &[TriMesh]) -> [f32; 2] {
     let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
     for b in meshes.iter().filter_map(TriMesh::bounds) {
@@ -256,20 +315,39 @@ fn copies(name: &str, count: u32) -> impl Iterator<Item = String> + '_ {
     (1..=count).map(move |i| if count > 1 { format!("{name} {i}") } else { name.to_owned() })
 }
 
+/// The posed meshes of one object as they lie on the bed, their footprint
+/// and the turn: as they are if the footprint has room on the bed, else
+/// turned about Z until it has (AG-SV-11). What fits at no turn stays.
+fn laid(meshes: Vec<TriMesh>, printer: &Printer) -> (Vec<TriMesh>, [f32; 2], Option<f64>) {
+    let size = footprint(&meshes);
+    let room = printer.bed.map(|side| side - 2.0 * ARRANGE_GAP_MM);
+    if size[0] <= room[0] && size[1] <= room[1] {
+        return (meshes, size, None);
+    }
+    let all: Vec<&TriMesh> = meshes.iter().collect();
+    let Some(deg) = turn_to_fit(&all, printer.bed, ARRANGE_GAP_MM, printer.corner) else {
+        return (meshes, size, None);
+    };
+    let turned = PrintPose { rotate: vec![([0.0, 0.0, 1.0], deg)], count: 1 }.apply_all(&all);
+    let size = footprint(&turned);
+    (turned, size, Some(deg))
+}
+
 /// Every part an object of its own, in its own pose.
-fn apart(parts: &[Part], slots: &[usize]) -> Vec<Posed> {
+fn apart(parts: &[Part], slots: &[usize], printer: &Printer) -> Vec<Posed> {
     parts
         .iter()
         .zip(slots)
         .flat_map(|(part, &slot)| {
             let pose = part.pose.clone().unwrap_or_default();
-            let mesh = pose.apply(&part.mesh);
-            let size = footprint(std::slice::from_ref(&mesh));
+            let (mut meshes, size, turned) = laid(vec![pose.apply(&part.mesh)], printer);
+            let mesh = meshes.pop().unwrap_or_default();
             copies(&part.name, pose.count)
                 .map(move |name| Posed {
                     name,
                     meshes: vec![(part.name.clone(), mesh.clone(), slot)],
                     footprint: size,
+                    turned,
                 })
                 .collect::<Vec<_>>()
         })
@@ -277,7 +355,7 @@ fn apart(parts: &[Part], slots: &[usize]) -> Vec<Posed> {
 }
 
 /// Parts with `print_with` inside their host, posed with it.
-fn together(parts: &[Part], slots: &[usize]) -> Result<Vec<Posed>, Refused> {
+fn together(parts: &[Part], slots: &[usize], printer: &Printer) -> Result<Vec<Posed>, Refused> {
     for part in parts {
         let Some(host) = &part.print_with else { continue };
         let refuse = |why: &str| {
@@ -303,14 +381,13 @@ fn together(parts: &[Part], slots: &[usize]) -> Result<Vec<Posed>, Refused> {
             let pose = host.pose.clone().unwrap_or_default();
             let mut together: Vec<&TriMesh> = vec![&host.mesh];
             together.extend(guests.iter().map(|(p, _)| &p.mesh));
-            let posed = pose.apply_all(&together);
-            let size = footprint(&posed);
+            let (posed, size, turned) = laid(pose.apply_all(&together), printer);
             let names = std::iter::once((host.name.clone(), slot))
                 .chain(guests.iter().map(|(p, s)| (p.name.clone(), *s)));
             let meshes: Vec<(String, TriMesh, usize)> =
                 names.zip(posed).map(|((name, slot), mesh)| (name, mesh, slot)).collect();
             copies(&host.name, pose.count)
-                .map(|name| Posed { name, meshes: meshes.clone(), footprint: size })
+                .map(|name| Posed { name, meshes: meshes.clone(), footprint: size, turned })
                 .collect::<Vec<_>>()
         })
         .collect())

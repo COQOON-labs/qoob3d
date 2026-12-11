@@ -763,8 +763,10 @@ print(section(sphere(20), "xz", 6).area());   // π (10² − 6²)
 
 ## Print analysis
 
-Both functions take the shape as it stands: +Z is up and the bed is the plane at the lowest
-z of the shape. Model a part in its print orientation, or turn it before asking.
+`bed_area` and `overhangs` take the shape as it stands: +Z is up and the bed is the plane at
+the lowest z of the shape. Model a part in its print orientation, or turn it before asking.
+`print_report` (below) gives the whole picture of a pose in one call and knows the pose a
+part declares.
 
 ### `bed_area(s) -> float`
 
@@ -792,6 +794,126 @@ print(overhangs(c, 40));                     // 0
 print(overhangs(sphere(20), 45));            // 184.0: the cap up to 45°
 ```
 
+### `thin_walls(s, min_mm) -> #{ area, thinnest, at, bbox, worst }`
+
+Where a wall of `s` is thinner than `min_mm`: railings, louvres, masts and fins that a
+nozzle cannot lay down. The wall behind a point of the surface is the way straight into the
+material (against the surface normal) to the far side of the body, measured on the mesh the
+project exports, at four points of every triangle.
+
+- `area`: mm² of the surface with a wall thinner than `min_mm` behind it; 0 means every wall
+  is thick enough. Both sides of a thin wall count.
+- `thinnest`: the thinnest wall of the whole shape in mm, whatever `min_mm` is, and `at` the
+  point `[x, y, z]` on the surface where it was measured.
+- `bbox`: `#{ min, max, size }` around the thin places, `()` if there are none. Give it to
+  `render` as region to look at them.
+- `worst`: the thin places one by one, the thinnest first, five at most: `#{ thickness, at,
+  area, bbox }` each. A place is what belongs together: both sides of one fin, a whole
+  railing bar.
+
+One line of a 0.4 mm nozzle needs 0.4 mm, a wall that holds something two lines. A thin
+place between two triangle points can be missed on large flat faces; sharp edges (a wedge,
+the rim of a chamfer) are thin by this measure right at the edge (leave them out with the
+option `edge`, below).
+
+```rhai
+let plate = box(40, 20, 2);
+let fin = box(0.3, 12, 6).move(0, 0, 2);     // 0.3 mm: thinner than one line
+let t = thin_walls(plate + fin, 0.4);
+print(t.area);                               // 144: both faces of the fin, 12 · 6 each
+print(t.thinnest);                           // 0.3
+print(t.bbox.size);                          // the box around the measured thin points
+print(thin_walls(plate, 0.4).area);          // 0: the plate is 2 mm thick
+```
+
+In a check: `expect(thin_walls(part("Railing"), 0.4).area == 0, "the railing prints")`.
+
+### `thin_walls(s, min_mm, #{ edge })`
+
+The same without the strip of `edge` mm beside sharp edges. Where two faces meet at an
+angle (a wedge, a chamfer, the rim of a rounding, the bow of a hull) the material runs out
+to nothing, so every such edge is thin by the plain measure, whatever the design; a printer
+rounds it off. With `edge` a point is not measured if the face it lies on and the face
+behind it would meet closer than `edge` mm. A wall with parallel faces (a fin, a railing, a
+shell) is always measured, however large `edge` is. Take one or two nozzle widths.
+
+```rhai
+// A lens 2 mm thick that ends in two sharp edges.
+let lens = common(cylinder(40, 10), cylinder(40, 10).move(38, 0, 0));
+print(thin_walls(lens, 1.0).worst.len());                  // 2: both edges
+print(thin_walls(lens, 1.0, #{ edge: 3.0 }).area);         // 0.0: nothing but the edges was thin
+let fin = box(20, 20, 5) + box(0.3, 10, 6).move(0, 0, 5);
+print(thin_walls(fin, 0.4, #{ edge: 3.0 }).worst[0].thickness);   // 0.3: the fin stays
+```
+
+### `print_report(s) -> #{ height_mm, layers, contact, slender, surface, visible, starts }`
+
+How the surface of `s` comes out of an FDM printer as it stands (+Z up, the bed at its
+lowest z), measured on the mesh the project exports. Every face gets one finish from the
+direction it looks into:
+
+- `bed`: lies on the bed and takes the texture of the plate.
+- `top`: level and looking up, closed by the top pattern.
+- `wall`: upright or steep: the even lines of the layers.
+- `stepped`: a shallow rising slope. Each layer stands back from the one below by
+  `layer / tan(slope)`; where that is more than `step` the slope shows terraces. At 0.2 mm
+  layers a slope of 10° has steps of 1.13 mm, one of 45° steps of 0.2 mm.
+- `overhang`: looks down and is flatter than `overhang` degrees from the horizontal: it
+  needs support, which leaves marks.
+
+The answer:
+
+- `height_mm`, `layers`; `contact: #{ area_mm2, size_mm: [x, y] }`, the faces on the bed and
+  the box around them; `slender`, the height over the shorter side of the contact (a high
+  value tips or wobbles).
+- `surface: #{ total_mm2, bed_mm2, top_mm2, wall_mm2, stepped_mm2, overhang_mm2,
+  widest_step }` with `widest_step: #{ width_mm, slope_deg, at }` or `()`.
+- `visible`: the same for the faces that are seen, `()` if none are declared (below).
+- `starts: #{ count, at }`: places where printing would begin in the air, like the tip of a
+  cone that hangs down; they need support however small. `at` lists up to five.
+
+Places are where the shape is modelled, also when the report turns it. Not judged: support
+that would stand on the part itself, bridges, seams and warping.
+
+### `print_report(s, #{ layer, overhang, step, rotate, visible, hidden })`
+
+`layer` is the layer height in mm (default 0.2), `overhang` the limit in degrees (default
+45), `step` the widest step that still looks even (default 0.4, one line of a 0.4 mm
+nozzle). `rotate` turns the shape first, as the `pose` of a part does, and stands it on the
+bed: ask "what if it lay like this" without moving anything. `visible` and `hidden` say
+which faces are seen, as the part options of the same names do.
+
+```rhai
+// A ramp that rises by 10°: 100 mm long, 20 mm wide.
+let ramp = extrude(polygon([[0, 0], [100, 0], [100, 17.632698]]), 20).rotate("x", 90);
+let r = print_report(ramp);
+print(r.layers);                              // 89: 17.63 mm in layers of 0.2 mm
+print(r.surface.bed_mm2);                     // 2000.0: it lies on its base
+print(r.surface.stepped_mm2);                 // 2030.8532: the slope shows terraces …
+print(r.surface.widest_step.width_mm);        // 1.1343: … 0.2 / tan 10° wide
+print(print_report(ramp, #{ layer: 0.05 }).surface.stepped_mm2);   // 0.0: steps of 0.28 mm pass
+let back = print_report(ramp, #{ rotate: ["x", 180], visible: #{ facing: "+z" } });
+print(back.visible.overhang_mm2);             // 2030.8532: on its back the slope needs support
+print(back.surface.bed_mm2);                  // 0.0: and it stands on an edge
+```
+
+### `print_report(name)`, `print_report(name, #{ … })`
+
+With the name of a part instead of a shape (in checks and throwaway scripts) the part is
+measured **in the print pose it declares** and with the faces it declares as seen, so a
+check cannot drift from the part. Options replace what the part declares. This is the check
+that holds a pose: nothing that is seen has terraces or support marks.
+
+```rhai
+part("Roof", #{ pose: #{ rotate: ["y", 10] }, visible: #{ facing: "+z", within: 30 } }, |deps|
+    extrude(polygon([[0, 0], [100, 0], [100, 17.632698]]), 20).rotate("x", 90));
+check("roof_prints_clean", || {
+    let seen = print_report("Roof").visible;        // in its pose the slope is a level top
+    expect_eq(seen.stepped_mm2 + seen.overhang_mm2, 0.0, "steps or support marks on the roof");
+    expect(print_report("Roof", #{ rotate: ["x", 0] }).visible.stepped_mm2 > 2000, "as modelled it has steps");
+});
+```
+
 ## FDM helpers
 
 ### `pin(d, l) -> Shape`
@@ -803,7 +925,10 @@ bottom of a part.
 
 The matching hole as a cutting tool: diameter `d + 2·clearance`, depth `l + clearance`, from
 z = 0 down to z = −(`l` + `clearance`). `clearance` ≥ 0 (FDM: 0.1–0.2 mm). Move it to the top
-face of the receiving part and cut.
+face of the receiving part and cut. The clearance a printer needs is measured once with the
+MCP tool `fit_sample` (a plate of holes with growing clearance and loose pins) and read from
+the project values: `hole(d, l, value("fit.slip"))` for a pin that slides,
+`value("fit.press")` for one that is pressed in and holds.
 
 ```rhai
 let base = box(20, 20, 10);
@@ -902,8 +1027,9 @@ In a project folder the files `parts/*.rhai` declare parts;
 ### `part(name, options, |deps| shape)`
 
 Declares the part `name` (unique in the project). `options` is a map; `depends` lists the
-parts this one needs, `pose` how it is printed and `color` and `print_with` in which filament
-(both below; other keys such as `material` are free). The closure gets
+parts this one needs, `pose` how it is printed, `color` and `print_with` in which filament,
+`mirror` its counterpart on the other side, `visible`/`hidden` which of its faces are
+seen and `kit` the kits it belongs to (all below; other keys such as `material` are free). The closure gets
 `deps`, a map from each dependency name to its built shape, and returns the part's shape.
 Several parts per file are fine. The service finds the declarations without running the
 closures and without any geometry: code outside the closures must not call CAD functions.
@@ -927,11 +1053,57 @@ part("Lower_Hull", #{ pose: #{ rotate: ["x", 180] } }, |deps| box(40, 20, 10).mo
 part("Propeller", #{ pose: #{ count: 4 } }, |deps| cylinder(8, 3));
 ```
 
+What a model has on both sides is written once: `mirror: "xz"` (or `"xy"`, `"yz"`: the plane
+through the origin) declares a second part, the mirror image of this one, named
+`<name>_mirror`; `mirror: #{ plane: "xz", name: "Davit_SB" }` gives it a name. The
+counterpart is a part like any other: it is built, shown, checked and exported under its
+name, other parts can depend on it, and it has the colour, the `print_with` and the mirrored
+print pose of its original. A change of the original changes both.
+
+```rhai
+part("Davit_PS", #{ mirror: #{ plane: "xz", name: "Davit_SB" } }, |deps| box(4, 4, 20).move(10, 12, 0));
+part("Rail", #{ mirror: "xz" }, |deps| box(60, 1, 8).move(0, 14.5, 0));   // and "Rail_mirror"
+part("Deck", #{ depends: ["Davit_PS", "Davit_SB"] }, |deps| box(80, 30, 2).move(0, 0, -2));
+```
+
+Say which faces of a part are seen with `visible` and `hidden`, so the print report
+(`print_report`, the tool of the same name, `render` with `print_surfaces`) can tell
+terraces and support marks that matter from those nobody sees. Each is `"all"`, one rule or
+a list of rules; a rule is `#{ facing, within, box }` with at least `facing` or `box`:
+
+- `facing`: the direction the faces look into: `"+x"`, `"-x"`, … `"-z"` or `[x, y, z]`;
+  `within`: how far a face may turn away from it, in degrees (default 45).
+- `box: [[x, y, z], [x, y, z]]`: only faces in this box, in mm.
+
+Seen is what a `visible` rule picks and no `hidden` rule does; with `hidden` alone
+everything else is seen. Rules are in the coordinates the part is modelled in, whatever its
+print pose; a mirror image gets the mirrored rules. A rule picks whole faces of the mesh (a
+large flat face is two triangles, each taken by its middle): use `box` to tell faces apart,
+not to cut one.
+
+```rhai
+// The outside of a hull half: seen from the side and from below, not where it is glued.
+part("Hull_PS", #{ visible: [#{ facing: "+y", within: 80 }, #{ facing: "-z" }],
+                   hidden: #{ box: [[-50, -1, -20], [50, 1, 20]] } }, |deps| box(100, 12, 20).move(0, 6, 0));
+part("Deck", #{ visible: #{ facing: "+z" }, pose: #{ rotate: ["x", 180] } }, |deps| box(100, 24, 2).move(0, 0, 10));
+```
+
 Give a part its colour with `color: "#RRGGBB"` (or a basic name: black, silver, gray, white,
 maroon, red, orange, purple, fuchsia, green, lime, olive, yellow, navy, blue, teal, aqua):
 pictures show the part in it, and an export
 as a slicer project (`export` with `project`) prints it in a filament of that colour, one
-filament per distinct colour. There are two ways to print a model in several colours:
+filament per distinct colour.
+
+A part one looks through gets an opacity as two more digits, `color: "#RRGGBBAA"`: from
+`01` (almost clear) to `FF` (opaque), e.g. `"#303A4280"` for smoked glass; `"clear"` is
+glass without a colour of its own (`#FFFFFF40`). Pictures show what is behind such a part
+through it (through one layer of glass: a second pane behind the first is not drawn), and
+a slicer project gives it a translucent filament of its own. The opacity is how the part
+looks, not a promise of the print: how clear a printed part gets depends on its walls,
+infill and layer height. Pictures that mark faces (`thin_mm`, `print_surfaces`) and
+edges-only pictures treat it as any other part; measures and checks do not know it.
+
+There are two ways to print a model in several colours:
 
 - **One colour per plate** (the default of the project export): every part is an object of
   its own, and parts of different colours never share a plate. No filament changes during a
@@ -947,6 +1119,20 @@ filament per distinct colour. There are two ways to print a model in several col
 part("Walls", #{ color: "#F4F4F4" }, |deps| cut(box(40, 20, 20), [box(2, 12, 8).move(-1, 4, 6)]));
 part("Windows", #{ color: "#202020", print_with: "Walls" }, |deps| box(2, 12, 8).move(-1, 4, 6));
 part("Roof", #{ color: "#C0392B", pose: #{ rotate: ["x", 180] } }, |deps| box(44, 24, 3).move(-2, -2, 20));
+part("Skylight", #{ color: "#303A4280" }, |deps| box(10, 10, 1).move(10, 5, 23));
+```
+
+A model that is printed in pieces of one colour each and put together afterwards is a
+**kit**: `kit: "Name"` (or a list of names) puts a part into it, and the kit is the parts
+that name it. A project may hold several kits (two variants of a split, a set of spares); a
+part in no kit is in none, and a mirror image is in the kits of its original. The MCP tool
+`kit_report` measures a kit as a whole (filaments, plates, seen faces, poses, overlaps) and
+`export {from_kit: "Name"}` writes its parts.
+
+```rhai
+part("Hull", #{ kit: "Tug", color: "#B03020", visible: #{ facing: "+z", within: 100 } }, |deps| box(60, 20, 8));
+part("Deck", #{ kit: "Tug", color: "#E8E0D0", visible: #{ facing: "+z" } }, |deps| box(60, 20, 1.5).move(0, 0, 8));
+part("Mast", #{ kit: ["Tug", "Spares"], color: "#E8E0D0" }, |deps| cylinder(2, 15).move(10, 0, 9.5));
 ```
 
 ### `value(id) -> value`

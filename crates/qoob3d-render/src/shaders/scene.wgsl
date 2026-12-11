@@ -27,6 +27,12 @@ struct Globals {
     axis_x: vec4<f32>,
     axis_y: vec4<f32>,
     restricted: vec4<f32>,
+    // Section plane n . p = d (xyz = n, w = d): what lies beyond it is cut away.
+    section: vec4<f32>,
+    // rgb = colour of cut material, a = section on (1) / off (0)
+    cut_color: vec4<f32>,
+    // rgb = colour of the edges in an edges-only picture, a = on (1) / off (0)
+    overlay: vec4<f32>,
 };
 
 // Bed polygons back to back: printable area, exclude zone, nozzle 1, nozzle 2
@@ -89,6 +95,11 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     return out;
 }
 
+// True where a section cuts the point away.
+fn cut_away(world_pos: vec3<f32>) -> bool {
+    return g.cut_color.a > 0.5 && dot(g.section.xyz, world_pos) > g.section.w;
+}
+
 fn view_dir_to_eye(world_pos: vec3<f32>) -> vec3<f32> {
     if (g.eye.w > 0.5) {
         return normalize(g.eye.xyz - world_pos);
@@ -96,8 +107,8 @@ fn view_dir_to_eye(world_pos: vec3<f32>) -> vec3<f32> {
     return -g.cam_forward.xyz;
 }
 
-@fragment
-fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+// The colour of a body's surface at a fragment, lit for the viewer.
+fn shade(in: MeshOut, front: bool) -> vec4<f32> {
     var n = normalize(in.normal);
     if (!front) { n = -n; }
     let v = view_dir_to_eye(in.world_pos);
@@ -114,10 +125,69 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let h = normalize(key + v);
     let spec = pow(max(dot(n, h), 0.0), 64.0) * 0.12;
 
-    // A part's own colour (alpha 1) replaces the theme's body colour.
-    let base = mix(g.body_color.rgb, in.color.rgb, in.color.a);
+    // A part's own colour (alpha above 0, its opacity) replaces the theme's
+    // body colour.
+    let base = select(g.body_color.rgb, in.color.rgb, in.color.a > 0.0);
     let color = base * (ambient + diffuse) + vec3<f32>(spec);
     return vec4<f32>(color, 1.0);
+}
+
+@fragment
+fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Edges only: the body hides what is behind it (depth) and paints nothing.
+    if (g.overlay.a > 0.5) { return vec4<f32>(0.0); }
+    return shade(in, front);
+}
+
+struct CutOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+// The bodies of a section: what lies beyond the plane is cut away. Through
+// the cut one looks at the inside of a body's skin: painted flat, it fills
+// the cut face of a closed body. It is lifted a hair towards the viewer
+// (a seventh of what edges get), so the bed does not shine through the
+// skin that lies on it; a wall thinner than that would let the cut colour
+// through.
+@fragment
+fn fs_mesh_cut(in: MeshOut, @builtin(front_facing) front: bool) -> CutOut {
+    if (cut_away(in.world_pos)) { discard; }
+    var out: CutOut;
+    out.depth = in.pos.z;
+    if (g.overlay.a > 0.5) {
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+    if (front) {
+        out.color = shade(in, true);
+        return out;
+    }
+    out.color = vec4<f32>(g.cut_color.rgb, 1.0);
+    let lifted = g.view_proj * vec4<f32>(towards_viewer(in.world_pos, 0.0002), 1.0);
+    out.depth = clamp(lifted.z / lifted.w, 0.0, 1.0);
+    return out;
+}
+
+// ---------------------------------------------------------------- translucent bodies
+// Drawn after everything else in two steps: first only the depth of all
+// translucent faces, then the colour of the ones that are nearest. One
+// looks through one layer of glass at what is opaque behind it, whatever
+// the order of the triangles.
+
+@fragment
+fn fs_glass_depth(in: MeshOut) -> @location(0) vec4<f32> {
+    if (cut_away(in.world_pos)) { discard; }
+    // Alpha 0 leaves the picture as it is; the depth is written.
+    return vec4<f32>(0.0);
+}
+
+@fragment
+fn fs_glass(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (cut_away(in.world_pos)) { discard; }
+    // Through a section one looks at the inside of the skin: the cut face.
+    if (!front && g.cut_color.a > 0.5) { return vec4<f32>(g.cut_color.rgb, 1.0); }
+    return vec4<f32>(shade(in, front).rgb, in.color.a);
 }
 
 // ---------------------------------------------------------------- lines
@@ -135,10 +205,13 @@ struct LineIn {
 struct LineOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) world_pos: vec3<f32>,
+    // 1 for lines that lie on bodies (edges): a section cuts them too.
+    @location(2) on_body: f32,
 };
 
-// Pulls a point slightly towards the viewer so edges win the depth test
-// against the faces they lie on.
+// Pulls a point slightly towards the viewer (by `amount` of the camera
+// distance) so edges win the depth test against the faces they lie on.
 fn towards_viewer(p: vec3<f32>, amount: f32) -> vec3<f32> {
     return p + view_dir_to_eye(p) * amount * g.orbit_target.w;
 }
@@ -152,6 +225,9 @@ fn vs_line(@builtin(vertex_index) vi: u32, in: LineIn) -> LineOut {
 
     var out: LineOut;
     out.color = in.color;
+    out.world_pos = in.a;
+    // Only edges are drawn with a depth offset.
+    out.on_body = step(1e-9, in.style.y);
     if (ca.w <= 0.0 || cb.w <= 0.0) {
         out.pos = vec4<f32>(0.0, 0.0, -1.0, 1.0); // behind the camera: drop
         return out;
@@ -169,6 +245,7 @@ fn vs_line(@builtin(vertex_index) vi: u32, in: LineIn) -> LineOut {
     var ends = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
     var sides = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
     let at_b = ends[vi];
+    out.world_pos = mix(in.a, in.b, at_b);
     let clip = mix(ca, cb, at_b);
     // Extend slightly along the line so joints between segments close.
     let along = (at_b * 2.0 - 1.0) * half_width;
@@ -179,6 +256,8 @@ fn vs_line(@builtin(vertex_index) vi: u32, in: LineIn) -> LineOut {
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    if (in.on_body > 0.5 && cut_away(in.world_pos)) { discard; }
+    if (in.on_body > 0.5 && g.overlay.a > 0.5) { return vec4<f32>(g.overlay.rgb, 1.0); }
     return in.color;
 }
 

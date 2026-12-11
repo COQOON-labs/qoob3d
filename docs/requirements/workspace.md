@@ -52,6 +52,7 @@ Findings of the Damen 5009 project that would break an overview of many projects
 | WS-MP-03 | Closing a tab stops its poller and frees its meshes; the service keeps running until its idle shutdown (WS-PRE-05). |
 | WS-MP-04 | The open tabs are restored at the next start (from the settings); a tab whose folder is gone is dropped with a note. |
 | WS-MP-05 | The status bar shows busy and waiting workers against the machine-wide budget (WS-PRE-06). |
+| WS-MP-06 | A project tab can also be opened in a window of its own (a second native window of the same app, an eframe viewport), and taken back into the tabs; tabs come first, windows are the second step. The human's wish of 2026-12-10: two to four projects open at once, preferably as tabs, windows as well. |
 
 ## 4. Claude accounts (S3)
 

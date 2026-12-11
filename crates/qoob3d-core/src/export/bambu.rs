@@ -29,6 +29,8 @@ pub struct Presets {
     pub printer: &'static str,
     pub process: &'static str,
     pub filament: &'static str,
+    /// The filament of a translucent colour (AG-SV-13).
+    pub translucent: &'static str,
 }
 
 /// The single-nozzle Bambu Lab printers (names as of Bambu Studio 2.9; the
@@ -36,25 +38,26 @@ pub struct Presets {
 /// Listed are the printers whose three presets the installed slicer has
 /// and marks as compatible with each other (checked by the service tests
 /// where Bambu Studio is installed). Printers with two nozzles need a
-/// filament-to-nozzle map on top and are not listed.
+/// filament-to-nozzle map on top and are not listed. The last name is the
+/// translucent filament's, which has no preset of its own for some printers.
 pub const PRESETS: &[Presets] = &[
-    preset("bambu-lab-a1", "Bambu Lab A1", "@BBL A1", "@BBL A1"),
-    preset("bambu-lab-a1-mini", "Bambu Lab A1 mini", "@BBL A1M", "@BBL A1M"),
-    preset("bambu-lab-p1s", "Bambu Lab P1S", "@BBL X1C", "@BBL P1S 0.4 nozzle"),
-    preset("bambu-lab-p2s", "Bambu Lab P2S", "@BBL P2S", "@BBL P2S"),
-    preset("bambu-lab-x1", "Bambu Lab X1", "@BBL X1C", "@BBL X1"),
-    preset("bambu-lab-x1-carbon", "Bambu Lab X1 Carbon", "@BBL X1C", "@BBL X1C"),
-    preset("bambu-lab-x1e", "Bambu Lab X1E", "@BBL X1C", "@BBL X1C"),
-    preset("bambu-lab-h2s", "Bambu Lab H2S", "@BBL H2S", "@BBL H2S"),
+    preset("bambu-lab-a1", "Bambu Lab A1", "@BBL A1", ["@BBL A1", "@BBL A1"]),
+    preset("bambu-lab-a1-mini", "Bambu Lab A1 mini", "@BBL A1M", ["@BBL A1M", "@BBL A1M"]),
+    preset("bambu-lab-p1s", "Bambu Lab P1S", "@BBL X1C", ["@BBL P1S 0.4 nozzle", "@BBL X1C"]),
+    preset("bambu-lab-p2s", "Bambu Lab P2S", "@BBL P2S", ["@BBL P2S", "@BBL P2S 0.4 nozzle"]),
+    preset("bambu-lab-x1", "Bambu Lab X1", "@BBL X1C", ["@BBL X1", "@BBL X1C"]),
+    preset("bambu-lab-x1-carbon", "Bambu Lab X1 Carbon", "@BBL X1C", ["@BBL X1C", "@BBL X1C"]),
+    preset("bambu-lab-x1e", "Bambu Lab X1E", "@BBL X1C", ["@BBL X1C", "@BBL X1C"]),
+    preset("bambu-lab-h2s", "Bambu Lab H2S", "@BBL H2S", ["@BBL H2S", "@BBL H2S"]),
 ];
 
 const fn preset(
     id: &'static str,
     printer: &'static str,
     process: &'static str,
-    filament: &'static str,
+    [filament, translucent]: [&'static str; 2],
 ) -> Presets {
-    Presets { id, printer, process, filament }
+    Presets { id, printer, process, filament, translucent }
 }
 
 impl Presets {
@@ -75,6 +78,17 @@ impl Presets {
     /// Name of the filament preset.
     pub fn filament_name(&self) -> String {
         format!("Bambu PLA Basic {}", self.filament)
+    }
+
+    /// Name of the filament preset of a translucent colour: PLA like the
+    /// other one, so both print in one object.
+    pub fn translucent_name(&self) -> String {
+        format!("Bambu PLA Translucent {}", self.translucent)
+    }
+
+    /// Name of the filament preset for `color` (sRGB and opacity).
+    pub fn filament_for(&self, color: [u8; 4]) -> String {
+        if color[3] == u8::MAX { self.filament_name() } else { self.translucent_name() }
     }
 }
 
@@ -103,8 +117,9 @@ pub struct ProjectObject<'a> {
 /// A kit laid out on plates.
 pub struct Project<'a> {
     pub objects: Vec<ProjectObject<'a>>,
-    /// The colour (sRGB) of each filament, in slot order.
-    pub filaments: Vec<[u8; 3]>,
+    /// The colour (sRGB and opacity) of each filament, in slot order; one
+    /// that is not opaque is a translucent material.
+    pub filaments: Vec<[u8; 4]>,
     /// Width and depth of the bed the plates were laid out for, mm.
     pub bed: [f32; 2],
     /// Largest print height of the printer, mm.
@@ -327,10 +342,9 @@ fn uuid(id: usize, kind: u8) -> String {
 fn project_settings(project: &Project<'_>) -> String {
     let n = project.filaments.len().max(1);
     let each = |item: &dyn Fn(usize) -> String| -> Vec<String> { (0..n).map(item).collect() };
-    let color = |i: usize| {
-        let [r, g, b] = project.filaments.get(i).copied().unwrap_or([0xC8; 3]);
-        format!("#{r:02X}{g:02X}{b:02X}")
-    };
+    let filament = |i: usize| project.filaments.get(i).copied().unwrap_or([0xC8, 0xC8, 0xC8, 0xFF]);
+    // Eight digits for a translucent colour, as the slicer writes its own.
+    let color = |i: usize| crate::project::color_text(filament(i));
     let presets = project.presets;
     let [w, d] = project.bed;
     let settings = serde_json::json!({
@@ -339,7 +353,7 @@ fn project_settings(project: &Project<'_>) -> String {
         "version": WRITER_VERSION,
         "printer_settings_id": presets.printer_name(),
         "print_settings_id": presets.process_name(),
-        "filament_settings_id": each(&|_| presets.filament_name()),
+        "filament_settings_id": each(&|i| presets.filament_for(filament(i))),
         "filament_colour": each(&color),
         "filament_diameter": each(&|_| "1.75".to_owned()),
         "filament_self_index": each(&|i| (i + 1).to_string()),
