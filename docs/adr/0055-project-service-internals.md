@@ -100,6 +100,9 @@ caches the answer by the bytes of the file and its literally imported modules.
   writes back only cache entries it found. `/status` and `/mesh` never wait for a large file
   (above 1 MiB): it is hashed by one background thread, its parts are `outdated` meanwhile
   and the file is listed in `hashing`. Builds, checks and the review gate hash what they need.
+  A digest is trusted only if the file was older than a second when it was read. A large file
+  that was younger (one dated in the future always is) is known to `/status` by that digest
+  and hashed once more when it is old enough; hashing it at every poll never ended.
   Rhai sources are hashed by the request (they are read for the import scan anyway).
 - **Keys are remembered with their inputs** (WS-PRE-01): `Hashes::key` keeps the last key of
   every part next to its `KeyInputs` and hashes again only when an input changed, and
@@ -132,7 +135,8 @@ caches the answer by the bytes of the file and its literally imported modules.
   after the jobs were cancelled; an overview reads it without starting anything.
 - **Idle shutdown** (WS-PRE-05): the service stops after `[service] idle_min` (default 30,
   fractions allowed, read at start) without allowed requests and without unfinished jobs; a
-  job that ends starts the idle time anew. Refused requests (403) do not keep it alive.
+  job that ends and a request that is answered start the idle time anew (`/measure` and
+  `/overlaps` are no jobs and may wait long for a worker slot). Refused requests (403) do not keep it alive.
 - **A service never outlives its executable** (WS-PRE-07). Finding of 2026-12-10: a service
   that ran through a new build of `qoob3d` started its next workers from the new file. The
   workers wrote cache entries under keys with their kernel fingerprint (WS-PRE-02), the
@@ -169,7 +173,9 @@ one less than the physical cores, at least 1. Every worker request takes a slot 
 takes a worker (`Service::work`), except declaration discovery, which is bounded and which
 builds wait for. A job whose requests all wait is shown `queued` with `reason: "waiting for a
 worker slot"`; `/status` reports `workers.slots {budget, held, waiting}`. A dead service frees
-its slots because the OS releases its locks.
+its slots because the OS releases its locks. Only a held lock is a busy slot: a runtime folder
+that is gone (temporary folders are cleaned) is made again, and where a lock cannot be made or
+taken the service works without a budget, instead of waiting forever for a slot.
 
 ### Token on localhost
 

@@ -193,6 +193,10 @@ fn common(request: &Request, parts: &[String]) -> Result<Value, PartError> {
     Ok(json!({"volume": volume, "bbox": bbox}))
 }
 
+/// Shapes no farther apart than this may overlap, mm: OCCT returns the
+/// distance of overlapping freeform bodies with rounding noise, not as 0.
+const TOUCHING: f64 = 1e-6;
+
 /// The measures of `parts[0]`, with `distance` and `common_volume` to
 /// `parts[1]` if given.
 fn measure(request: &Request, parts: &[String]) -> Result<Value, PartError> {
@@ -204,8 +208,11 @@ fn measure(request: &Request, parts: &[String]) -> Result<Value, PartError> {
         let failed = |e| PartError::new(super::ErrorKind::Script, format!("measure: {e}"));
         let distance = script::distance(&a, &b).map_err(failed)?;
         // Apart: nothing in common, and no boolean that could only fail.
-        let common =
-            if distance > 0.0 { 0.0 } else { script::common_volume(&a, &b).map_err(failed)? };
+        let common = if distance > TOUCHING {
+            0.0
+        } else {
+            script::common_volume(&a, &b).map_err(failed)?
+        };
         result["distance"] = json!(distance);
         result["common_volume"] = json!(common);
     }

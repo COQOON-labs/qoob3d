@@ -1116,6 +1116,14 @@ bool qoob3d_is_valid(const TopoDS_Shape &shape) {
   });
 }
 
+bool qoob3d_has_freeform(const TopoDS_Shape &shape) {
+  return guarded("has_freeform", [&] {
+    TopTools_ListOfShape shapes;
+    shapes.Append(shape);
+    return has_freeform(shapes);
+  });
+}
+
 uint32_t qoob3d_solid_count(const TopoDS_Shape &shape) {
   return guarded("solid_count", [&] {
     TopTools_IndexedMapOfShape solids;

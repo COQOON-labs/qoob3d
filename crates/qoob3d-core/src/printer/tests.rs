@@ -45,3 +45,15 @@ fn a1_mini_is_small() {
     assert_eq!(mini.size(), [180.0, 180.0]);
     assert!(!mini.has_exclude_area());
 }
+
+#[test]
+fn the_corner_zone_is_a_box_at_the_front_left_corner_only() {
+    let corner = |id: &str| PrinterProfile::by_id(id).expect(id).corner_zone();
+    assert_eq!(corner("bambu-lab-p1s"), [18.0, 28.0]);
+    assert_eq!(corner("qidi-q2"), [11.0, 16.0]);
+    assert_eq!(corner("bambu-lab-a1-mini"), [0.0; 2], "no zone at all");
+    // A frame around the bed, a strip at its back, a box at its right.
+    for id in ["anycubic-kobra-3", "snapmaker-a350-dual", "elegoo-centauri", "snapmaker-j1"] {
+        assert_eq!(corner(id), [0.0; 2], "{id}");
+    }
+}

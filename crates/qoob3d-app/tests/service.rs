@@ -2262,6 +2262,48 @@ fn ag_sv_10_plates_follow_the_bed_of_the_printer() {
     assert!(warning.contains("fits at no turn"), "{long}");
 }
 
+/// The bed of the P1S is 256 x 256 mm with a zone of 18 x 28 mm at its
+/// front left corner that stays empty: 246 x 246 mm of room, 228 mm beside
+/// the zone and 218 mm behind it.
+#[test]
+fn ag_sv_11_what_the_corner_of_the_bed_is_in_the_way_of_is_turned() {
+    let p = Project::new("turn-beside-the-corner", "");
+    p.write(
+        "parts/plates.rhai",
+        "part(\"Wide\", #{ color: \"#808080\" }, |deps| box(240, 220, 2));\n\
+         part(\"Deep\", #{ color: \"#808080\" }, |deps| box(220, 240, 2));\n\
+         part(\"Disc\", #{ color: \"#808080\" }, |deps| cylinder(240, 2));\n\
+         part(\"Square\", #{ color: \"#808080\" }, |deps| box(240, 240, 2));\n",
+    );
+    let s = Service::start(&p);
+    let export = |part: &str| {
+        let body = json!({"parts": [part], "format": "3mf", "project": part,
+            "printer": "bambu-lab-p1s"});
+        s.post("/export", &body).ok()["details"][0].clone()
+    };
+    let deep = export("Deep");
+    assert_eq!(deep["objects"][0]["fits"], json!(true), "beside the zone: {deep}");
+    assert!(deep["objects"][0]["turned_deg"].is_null(), "{deep}");
+    // 240 mm have no room beside the zone and 220 mm none behind it, but a
+    // quarter turn makes it the plate above.
+    let wide = export("Wide");
+    assert_eq!(wide["objects"][0]["fits"], json!(true), "{wide}");
+    assert_eq!(wide["objects"][0]["turned_deg"], json!(90.0), "{wide}");
+    assert_eq!(wide["objects"][0]["size"], deep["objects"][0]["size"], "{wide}");
+    assert_eq!(wide["warnings"], json!([]), "{wide}");
+    // The box of the disc covers the zone, the disc does not: its nearest
+    // point to the corner is 128 · √2 − 120 = 61 mm away.
+    let disc = export("Disc");
+    assert_eq!(disc["objects"][0]["fits"], json!(true), "{disc}");
+    assert!(disc["objects"][0]["turned_deg"].is_null(), "a disc needs no turn: {disc}");
+    // The square covers the zone at every turn.
+    let square = export("Square");
+    assert_eq!(square["objects"][0]["fits"], json!(false), "{square}");
+    let warning = square["warnings"][0].as_str().unwrap_or_default();
+    assert!(warning.contains("Square (240 x 240 mm)"), "{square}");
+    assert!(warning.contains("18 x 28 mm") && warning.contains("fits at no turn"), "{square}");
+}
+
 #[test]
 fn ag_sv_11_export_turns_what_is_longer_than_the_bed() {
     let p = Project::new("turn-to-fit", "");
@@ -2934,6 +2976,72 @@ fn ws_pre_05_an_idle_service_stops_and_a_polling_client_keeps_it_alive() {
     // A service that stopped while the job ran cancelled it.
     let last = summary(&p).expect("summary.json written at shutdown");
     assert_eq!(last["parts"]["current"], json!(5), "the job was cut off: {last}");
+}
+
+/// A client that hangs with its connection open, in the middle of a large
+/// answer, is given up: it does not keep the service alive.
+#[test]
+fn ws_pre_05_a_client_that_stops_reading_does_not_keep_the_service() {
+    use std::io::{Read as _, Write as _};
+    let p = Project::new("ws-pre-05-stalled", "[service]\nidle_min = 0.05\n[workers]\ncount = 1\n");
+    p.write("parts/normal.rhai", NORMAL);
+    let mut s = Service::start(&p);
+    s.post("/build", &json!({"parts": null, "wait_s": 60})).ok();
+    // The cached mesh, made larger than what the sockets buffer.
+    let folder = std::fs::read_dir(p.path(".qoob3d/cache/Normal")).expect("the cache");
+    let mesh = folder
+        .filter_map(|e| Some(e.ok()?.path()))
+        .find(|path| path.extension().is_some_and(|e| e == "qmsh"))
+        .expect("the cached mesh");
+    let file = std::fs::File::options().write(true).open(&mesh).expect("open the mesh");
+    file.set_len(64 << 20).expect("a large mesh");
+    let service: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.path(".qoob3d/service.json")).expect("service.json"),
+    )
+    .expect("json");
+    let port = service["port"].as_u64().expect("port");
+    let token = service["token"].as_str().expect("token");
+    let mut stalled = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+    write!(
+        stalled,
+        "GET /mesh/Normal HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Qoob3d-Token: {token}\r\n\r\n"
+    )
+    .expect("ask");
+    let mut head = [0; 12];
+    stalled.read_exact(&mut head).expect("the answer begins");
+    assert_eq!(&head, b"HTTP/1.1 200");
+    // 10 s without progress, more than once while the last buffers fill.
+    assert!(service_exits(&mut s, Duration::from_secs(60)), "the hanging client keeps it alive");
+    drop(stalled);
+}
+
+/// A request that needs a worker but is no job (`/measure`) can wait for a
+/// slot longer than the idle time: the service answers it before it stops.
+#[test]
+fn ws_pre_05_a_service_that_answers_a_request_is_not_idle() {
+    let p = Project::new("ws-pre-05-answer", "[service]\nidle_min = 0.01\n[workers]\ncount = 1\n");
+    p.write("parts/normal.rhai", NORMAL);
+    let runtime = p.path("runtime");
+    std::fs::create_dir_all(&runtime).expect("runtime folder");
+    std::fs::write(runtime.join("budget.json"), r#"{"max_busy_workers": 1}"#).expect("budget");
+    let mut s = service_sharing(&p, &runtime);
+    s.post("/build", &json!({"parts": null, "wait_s": 60})).ok();
+    // Another service holds the only slot for five times the idle time.
+    let held = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(runtime.join("slot-0.lock"))
+        .expect("the lock file");
+    held.lock().expect("hold the slot");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        held.unlock().expect("free the slot");
+    });
+    let answer = s.post("/measure", &json!({"a": "Normal"}));
+    release.join().expect("the other service");
+    answer.ok();
+    assert!(service_exits(&mut s, Duration::from_secs(10)), "idle afterwards, it stops");
 }
 
 /// `qoob3d serve` of `p` with the runtime folder `runtime` (WS-PRE-06).

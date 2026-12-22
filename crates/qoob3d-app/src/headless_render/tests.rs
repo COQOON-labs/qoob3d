@@ -24,12 +24,37 @@ fn a_focal_length_sees_what_a_full_frame_camera_sees() {
 /// AG-MC-18: the side of the plane the camera stands on is cut away.
 #[test]
 fn a_section_cuts_away_the_side_of_the_camera() {
+    let photo = Shot::Photo(PhotoCamera {
+        eye: [0.0; 3],
+        target: [1.0; 3],
+        roll_deg: 0.0,
+        lens: Lens::FovDeg(30.0),
+        optics: Optics::default(),
+    });
     let section = Section { axis: 0, offset: 5.0 };
-    assert_eq!(section.towards(Vec3::new(100.0, 0.0, 0.0)), ([1.0, 0.0, 0.0, 5.0], true));
-    assert_eq!(section.towards(Vec3::new(-100.0, 0.0, 0.0)), ([-1.0, 0.0, 0.0, -5.0], false));
+    let (right, left) = (Vec3::new(100.0, 0.0, 0.0), Vec3::new(-100.0, 0.0, 0.0));
+    assert_eq!(section.towards(photo, right), ([1.0, 0.0, 0.0, 5.0], true));
+    assert_eq!(section.towards(photo, left), ([-1.0, 0.0, 0.0, -5.0], false));
     // A camera in the plane cuts the positive side.
-    let (plane, positive) = Section { axis: 2, offset: 0.0 }.towards(Vec3::new(9.0, 9.0, 0.0));
-    assert_eq!((plane, positive), ([0.0, 0.0, 1.0, 0.0], true));
+    let level = Section { axis: 2, offset: 0.0 };
+    assert_eq!(level.towards(photo, Vec3::new(9.0, 9.0, 0.0)), ([0.0, 0.0, 1.0, 0.0], true));
+    // A view looks from its direction, wherever its camera is put.
+    for (view, axis, positive) in [
+        (ViewPreset::Right, 0, true),
+        (ViewPreset::Left, 0, false),
+        (ViewPreset::Front, 1, false),
+        (ViewPreset::Back, 1, true),
+        (ViewPreset::Iso, 1, false),
+        (ViewPreset::Top, 2, true),
+        (ViewPreset::Bottom, 2, false),
+    ] {
+        for offset in [-60.0, 60.0] {
+            let (_, cut) = Section { axis, offset }.towards(Shot::View(view), Vec3::ZERO);
+            assert_eq!(cut, positive, "{view:?} at {offset}");
+        }
+    }
+    // A plane seen edge-on: the side of the camera, as for a photo.
+    assert!(!section.towards(Shot::View(ViewPreset::Front), left).1);
 
     let bounds = Aabb { min: [-10.0, -20.0, 0.0], max: [10.0, 20.0, 30.0] };
     assert_eq!(section.kept(bounds, true).max, [5.0, 20.0, 30.0]);

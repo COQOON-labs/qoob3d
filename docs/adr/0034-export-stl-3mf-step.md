@@ -63,14 +63,17 @@ solids the script API can cut, measure and ray-cast, not display-only meshes.
 - **Watertight means the exported form** (`TriMesh::export_report`): the build flag, the
   export details and `mesh_report` analyse the welded mesh. Counting triangles the export
   drops anyway flagged closed exports as open.
-- **Too long for the bed means turned, not only reported** (AG-SV-11): a kit and a slicer
-  project turn an object about Z when its footprint is larger than the bed
+- **No room on the bed means turned, not only reported** (AG-SV-11): a kit and a slicer
+  project turn an object about Z when it has no room on the bed as it is posed
   (`turn_to_fit` in `qoob3d-core`: whole degrees, tried on the convex hull of the outline,
   the turn with the most room to the bed's edges wins, clear of the printer's exclusion
-  zone). A 300 mm hull on a 256 mm bed lies on the diagonal; the agent no longer has to
-  compute a pose for the one printer the human happens to use. Only what does not fit is
-  turned, so a pose the script chose stays; a turned object gets a plate for itself, because
-  its bounding box says nothing about the room it leaves. The turn is baked into the mesh
+  zone). In a slicer project a quarter turn comes first: 240 x 220 mm have no room beside or
+  behind the zone of a P1S, 220 x 240 mm do. A 300 mm hull on a 256 mm bed lies on the
+  diagonal; the agent does not compute a pose for the one printer the human happens to use.
+  What fits is never turned, so a pose the script chose stays. An object that fits only in the middle of the bed gets a plate for itself,
+  because its bounding box says nothing about the room it leaves. One function (`lying`)
+  decides this for the plates and for the pose candidates (AG-PR-03), which would else
+  recommend poses the export cannot lay. The turn is baked into the mesh
   and reported as `turned_deg`.
 - **Wall thickness is measured on the exported mesh** (AG-SC-39, `TriMesh::thin_walls`): a
   ray from four points of every triangle along the inward normal to where it leaves the

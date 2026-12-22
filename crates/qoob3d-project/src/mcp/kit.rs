@@ -424,6 +424,11 @@ impl Kit<'_> {
         &self.parts[index].slicer.name
     }
 
+    /// How many times `piece` prints: the count of its host's pose.
+    fn copies(&self, piece: &Piece) -> u32 {
+        self.parts[piece.members[0]].slicer.pose.as_ref().map_or(1, |pose| pose.count)
+    }
+
     /// The object of the plan the host of `piece` prints in.
     fn object(&self, piece: &Piece) -> Option<(&slicer::Posed, &qoob3d_core::project::Placement)> {
         let plan = self.plan?;
@@ -459,7 +464,7 @@ impl Kit<'_> {
         let mut entry = json!({
             "part": host.slicer.name,
             "color": host.slicer.color.map(color_text),
-            "count": host.slicer.pose.as_ref().map_or(1, |p| p.count),
+            "count": self.copies(piece),
             "bodies": piece.bodies,
             "seen_declared": host.seen_declared,
             "seen_overhang_mm2": rounded(seen.overhang),
@@ -507,17 +512,16 @@ impl Kit<'_> {
         let mut colours: Vec<Option<[u8; 4]>> = self.parts.iter().map(|p| p.slicer.color).collect();
         colours.sort_unstable();
         colours.dedup();
-        let pieces = self
-            .pieces
-            .iter()
-            .map(|piece| self.parts[piece.members[0]].slicer.pose.as_ref().map_or(1, |p| p.count))
-            .map(|count| count as usize)
-            .sum();
+        let pieces = self.pieces.iter().map(|piece| self.copies(piece) as usize).sum();
         (pieces, colours.len(), Value::Null, 0)
     }
 
     fn totals(&self, overlaps: Option<&Value>) -> Value {
-        let sum = |f: fn(&Surface) -> f64| -> f64 { self.pieces.iter().map(|p| f(p.seen())).sum() };
+        // Every copy counts: two variants of a split are compared by this.
+        let sum = |f: fn(&Surface) -> f64| -> f64 {
+            self.pieces.iter().map(|p| f(p.seen()) * f64::from(self.copies(p))).sum()
+        };
+        let starts = |p: &Piece| p.surfaces.starts.len() * self.copies(p) as usize;
         let (pieces, colours, plates, multicolour) = self.plan.map_or_else(
             || self.unplanned(),
             |plan| {
@@ -536,7 +540,7 @@ impl Kit<'_> {
             "multicolour_pieces": multicolour,
             "seen_overhang_mm2": rounded(sum(|s| s.overhang)),
             "seen_stepped_mm2": rounded(sum(|s| s.stepped)),
-            "starts": self.pieces.iter().map(|p| p.surfaces.starts.len()).sum::<usize>(),
+            "starts": self.pieces.iter().map(starts).sum::<usize>(),
             "overlaps": overlaps.map(|o| o["overlaps"].as_array().map_or(0, Vec::len)),
         })
     }
@@ -620,7 +624,7 @@ impl Kit<'_> {
                     ),
                 ));
             }
-            all.extend(problems::of_piece(name, piece));
+            all.extend(problems::of_piece(name, piece, self.copies(piece)));
         }
         if let Some(plan) = self.plan {
             all.extend(self.crowded(plan));

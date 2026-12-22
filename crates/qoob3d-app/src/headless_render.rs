@@ -87,10 +87,17 @@ pub struct Section {
 
 impl Section {
     /// The plane for the renderer and whether the positive side is cut
-    /// away: the side the camera at `eye` stands on (so it looks at the
-    /// cut), the positive side for a camera in the plane.
-    fn towards(self, eye: Vec3) -> ([f32; 4], bool) {
-        let positive = eye[self.axis] >= self.offset;
+    /// away: the side `shot` looks from, so it looks at the cut. A photo is
+    /// taken from the place of its camera at `eye`, the positive side for a
+    /// camera in the plane. A view without perspective is seen from
+    /// infinitely far: its direction decides, and `eye` only for a plane
+    /// that is seen edge-on.
+    fn towards(self, shot: Shot, eye: Vec3) -> ([f32; 4], bool) {
+        let from = match shot {
+            Shot::View(view) => view.eye_direction()[self.axis],
+            Shot::Photo(_) => 0.0,
+        };
+        let positive = if from == 0.0 { eye[self.axis] >= self.offset } else { from > 0.0 };
         let sign = if positive { 1.0 } else { -1.0 };
         let mut plane = [0.0; 4];
         plane[self.axis] = sign;
@@ -427,7 +434,7 @@ pub(crate) fn render_shots(
         options.edges_only = look.edges.map(|color| color.map(to_linear));
         options.lens_shift = canvas.lens().map_or([0.0; 2], |(_, shift)| shift);
         if let Some(section) = look.section {
-            let (plane, positive) = section.towards(camera.eye());
+            let (plane, positive) = section.towards(shot, camera.eye());
             options.section = Some(plane);
             if look.frame.is_none() && matches!(shot, Shot::View(_)) {
                 (camera, _, _) =

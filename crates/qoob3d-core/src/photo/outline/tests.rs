@@ -111,7 +111,7 @@ fn ag_ph_04_a_cube_seen_from_the_front_is_the_outline_of_its_face() {
     // side faces look away, so the face's edges are where the body ends.
     let cube = block([-5.0, 0.0, 0.0], [5.0, 10.0, 10.0]);
     let (eye, target) = ([0.0, -100.0, 5.0], [0.0, 0.0, 5.0]);
-    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, Settings::default());
+    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, &Settings::default());
     assert_eq!((edges.lines.len(), edges.short, edges.dropped), (1, 0, 0), "{edges:?}");
     let line = &edges.lines[0];
     assert_eq!((line.kind, line.mesh), (Kind::Outline, 0));
@@ -136,7 +136,7 @@ fn ag_ph_04_a_cube_seen_from_a_corner_has_an_outline_and_three_creases() {
     let cube = block([-5.0, 0.0, 0.0], [5.0, 10.0, 10.0]);
     // From the front left above: the faces x = −5, y = 0 and z = 10 show.
     let (eye, target) = ([-60.0, -80.0, 65.0], [0.0, 5.0, 5.0]);
-    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, Settings::default());
+    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, &Settings::default());
     let at = |p: P| pixel(eye, target, SIZE, p);
     let outlines: Vec<&Line> = edges.lines.iter().filter(|l| l.kind == Kind::Outline).collect();
     let creases: Vec<&Line> = edges.lines.iter().filter(|l| l.kind == Kind::Crease).collect();
@@ -169,17 +169,26 @@ fn ag_ph_04_a_cube_seen_from_a_corner_has_an_outline_and_three_creases() {
 
     // Faces that meet at 90° are no crease for a limit above that.
     let flat = Settings { crease_deg: 91.0, ..Settings::default() };
-    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, flat);
+    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, &flat);
     assert_eq!(edges.lines.len(), 1, "{edges:?}");
 
     // The longest lines are kept, the rest is counted.
     let two = Settings { max_lines: 2, ..Settings::default() };
-    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, two);
+    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, &two);
     assert_eq!((edges.lines.len(), edges.dropped, edges.short), (2, 2, 0));
     assert_eq!(edges.lines[0].kind, Kind::Outline);
     let long = Settings { min_px: 100.0, ..Settings::default() };
-    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, long);
+    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, &long);
     assert_eq!((edges.lines.len(), edges.short, edges.dropped), (1, 3, 0), "{edges:?}");
+
+    // Only the kinds asked for count against the limits.
+    let creases = Settings { kinds: vec![Kind::Crease], max_lines: 2, ..Settings::default() };
+    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, &creases);
+    assert_eq!(edges.lines.iter().map(|l| l.kind).collect::<Vec<_>>(), [Kind::Crease; 2]);
+    assert_eq!((edges.short, edges.dropped), (0, 1), "{edges:?}");
+    let outline = Settings { kinds: vec![Kind::Outline], min_px: 100.0, ..Settings::default() };
+    let edges = visible_edges(&[&cube], &camera(eye, target), SIZE, &outline);
+    assert_eq!((edges.lines.len(), edges.short, edges.dropped), (1, 0, 0), "{edges:?}");
 }
 
 #[test]
@@ -191,7 +200,7 @@ fn ag_ph_04_a_mesh_not_listed_still_hides_edges() {
     let bar = block([-30.0, 20.0, 8.0], [30.0, 22.0, 12.0]);
     let view = camera([0.0, -200.0, 10.0], [0.0, 0.0, 10.0]);
     let settings = Settings { max_lines: 2, ..Settings::default() };
-    let edges = visible_edges_of(&[&plate, &bar], &[false, true], &view, [800.0, 600.0], settings);
+    let edges = visible_edges_of(&[&plate, &bar], &[false, true], &view, [800.0, 600.0], &settings);
     assert_eq!(edges.lines.iter().map(|l| l.mesh).collect::<Vec<_>>(), [1, 1], "{edges:?}");
     assert_eq!((edges.short, edges.dropped), (0, 0), "{edges:?}");
 }
@@ -203,7 +212,7 @@ fn ag_ph_04_what_stands_in_front_hides_an_edge() {
     let bar = block([-30.0, 20.0, 8.0], [30.0, 22.0, 12.0]);
     let (eye, target) = ([0.0, -200.0, 10.0], [0.0, 0.0, 10.0]);
     let size = [800.0, 600.0];
-    let edges = visible_edges(&[&plate, &bar], &camera(eye, target), size, Settings::default());
+    let edges = visible_edges(&[&plate, &bar], &camera(eye, target), size, &Settings::default());
     let of = |mesh: usize| edges.lines.iter().filter(|l| l.mesh == mesh).collect::<Vec<_>>();
     // The plate is whole: the outline of its front face.
     assert_eq!(of(0).len(), 1, "{edges:?}");
@@ -231,12 +240,12 @@ fn ag_ph_04_what_stands_in_front_hides_an_edge() {
     }
     // Entirely behind the plate nothing is left of a body.
     let hidden = block([-4.0, 20.0, 8.0], [4.0, 22.0, 12.0]);
-    let edges = visible_edges(&[&plate, &hidden], &camera(eye, target), size, Settings::default());
+    let edges = visible_edges(&[&plate, &hidden], &camera(eye, target), size, &Settings::default());
     assert!(edges.lines.iter().all(|l| l.mesh == 0), "{edges:?}");
     // Bodies that touch do not hide each other's edges: a cube on the plate's
     // front, its far edges lie in the plate's face.
     let on = block([-2.0, -4.0, 8.0], [2.0, 0.0, 12.0]);
-    let edges = visible_edges(&[&plate, &on], &camera(eye, target), size, Settings::default());
+    let edges = visible_edges(&[&plate, &on], &camera(eye, target), size, &Settings::default());
     let cube: Vec<&Line> = edges.lines.iter().filter(|l| l.mesh == 1).collect();
     assert_eq!(cube.len(), 1, "{edges:?}");
     assert!(closed(cube[0]) && cube[0].pixels.len() == 5, "{cube:?}");
@@ -246,7 +255,7 @@ fn ag_ph_04_what_stands_in_front_hides_an_edge() {
 fn ag_ph_04_a_round_body_has_one_smooth_outline() {
     let sphere = ball(24, 10.0);
     let eye = [7.0, -100.0, 3.0];
-    let edges = visible_edges(&[&sphere], &camera(eye, [0.0; 3]), SIZE, Settings::default());
+    let edges = visible_edges(&[&sphere], &camera(eye, [0.0; 3]), SIZE, &Settings::default());
     // Its facets meet at 7.5°: no crease, and the outline is one closed line.
     assert_eq!(edges.lines.len(), 1, "{edges:?}");
     let line = &edges.lines[0];
@@ -271,7 +280,7 @@ fn ag_ph_04_edges_follow_the_lens_and_stay_in_the_picture() {
     let (eye, target) = ([0.0, -100.0, 5.0], [0.0, 0.0, 5.0]);
     let optics = Optics { center: [0.4, 0.55], k1: -0.2 };
     let view = PhotoView { optics, ..camera(eye, target) };
-    let edges = visible_edges(&[&cube, &outside], &view, SIZE, Settings::default());
+    let edges = visible_edges(&[&cube, &outside], &view, SIZE, &Settings::default());
     assert_eq!(edges.lines.len(), 1, "{edges:?}");
     let line = &edges.lines[0];
     assert_eq!((line.kind, line.mesh), (Kind::Outline, 0));
@@ -286,7 +295,7 @@ fn ag_ph_04_edges_follow_the_lens_and_stay_in_the_picture() {
     // A bar that runs through the camera and beyond: what is ahead and in
     // the picture is shown, nothing else.
     let through = block([-1.0, -300.0, 0.0], [1.0, 300.0, 2.0]);
-    let edges = visible_edges(&[&through], &camera(eye, target), SIZE, Settings::default());
+    let edges = visible_edges(&[&through], &camera(eye, target), SIZE, &Settings::default());
     assert!(!edges.lines.is_empty(), "the bar is ahead as well");
     for p in edges.lines.iter().flat_map(|l| &l.pixels) {
         assert!((0..2).all(|k| (-STEP_PX..=SIZE[k] + STEP_PX).contains(&p[k])), "{p:?}");
@@ -303,20 +312,20 @@ fn ag_ph_04_the_rim_of_an_open_mesh_is_a_border() {
     };
     for eye in [[0.0, -100.0, 5.0], [0.0, 100.0, 5.0]] {
         let view = camera(eye, [0.0, 0.0, 5.0]);
-        let edges = visible_edges(&[&square], &view, SIZE, Settings::default());
+        let edges = visible_edges(&[&square], &view, SIZE, &Settings::default());
         assert_eq!(edges.lines.len(), 1, "{edges:?}");
         let line = &edges.lines[0];
         assert!(line.kind == Kind::Border && closed(line) && line.pixels.len() == 5, "{line:?}");
     }
     // Nothing to see: no mesh, an empty mesh, a camera without a direction.
     let none = camera([0.0, -100.0, 5.0], [0.0, 0.0, 5.0]);
-    assert_eq!(visible_edges(&[], &none, SIZE, Settings::default()), Edges::default());
+    assert_eq!(visible_edges(&[], &none, SIZE, &Settings::default()), Edges::default());
     let empty = TriMesh::default();
-    assert_eq!(visible_edges(&[&empty], &none, SIZE, Settings::default()), Edges::default());
+    assert_eq!(visible_edges(&[&empty], &none, SIZE, &Settings::default()), Edges::default());
     let blind = camera([1.0; 3], [1.0; 3]);
-    assert_eq!(visible_edges(&[&square], &blind, SIZE, Settings::default()), Edges::default());
+    assert_eq!(visible_edges(&[&square], &blind, SIZE, &Settings::default()), Edges::default());
     // Indices outside the mesh are triangles without area, not a panic.
     let broken = TriMesh { indices: vec![0, 1, 9, 0, 2, 3], ..square };
-    let edges = visible_edges(&[&broken], &none, SIZE, Settings::default());
+    let edges = visible_edges(&[&broken], &none, SIZE, &Settings::default());
     assert_eq!(edges.lines.len(), 1, "the one whole triangle: {edges:?}");
 }

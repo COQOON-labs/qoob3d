@@ -16,7 +16,7 @@ fn ag_mc_33_the_arguments_have_defaults_and_bounds() {
         Sample { pin_d: 2.0, depth: 6.5, clearances: vec![0.1, 0.0], labels: false }
     );
     // The numbers reach the script as Rhai floats.
-    let script = sample.script();
+    let script = sample.script(VALUES_FILE);
     assert!(script.contains("let d = 2.0;") && script.contains("let depth = 6.5;"), "{script}");
     assert!(script.contains("let clearances = [0.1, 0.0];"), "{script}");
     assert!(script.contains("let labels = false;"), "{script}");

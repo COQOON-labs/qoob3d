@@ -374,7 +374,8 @@ impl Service {
     }
 
     /// Stops the service after `idle` without requests and without jobs
-    /// (WS-PRE-05); a job that ends starts the idle time anew. And stops
+    /// (WS-PRE-05); a job that ends and a request that is answered (it may
+    /// wait long for a worker slot) start the idle time anew. And stops
     /// it once its executable was replaced and neither a job nor a request
     /// runs (WS-PRE-07): its workers would be another build than itself, so
     /// the next client starts the new program instead. At once, jobs or
@@ -387,11 +388,13 @@ impl Service {
                 self.stop_as("the project folder was moved");
                 continue;
             }
-            if self.lock().jobs.values().any(|j| !j.state.finished()) {
+            if self.answering.load(Ordering::SeqCst) > 0
+                || self.lock().jobs.values().any(|j| !j.state.finished())
+            {
                 quiet_since = Instant::now();
                 continue;
             }
-            if self.pool.replaced() && self.answering.load(Ordering::SeqCst) == 0 {
+            if self.pool.replaced() {
                 self.stop_as("the qoob3d executable was replaced");
                 continue;
             }
@@ -474,6 +477,9 @@ impl Service {
 
     fn connection(&self, mut stream: TcpStream) {
         stream.set_read_timeout(Some(CLIENT_TIMEOUT)).ok();
+        // A client that hangs in the middle of an answer is given up: until
+        // then the request counts as answering, and the service as busy.
+        stream.set_write_timeout(Some(CLIENT_TIMEOUT)).ok();
         let start = Instant::now();
         let mut answering = None;
         let reply = match http::read_request(&stream) {

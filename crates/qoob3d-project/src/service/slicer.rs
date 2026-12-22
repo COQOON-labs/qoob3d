@@ -10,8 +10,9 @@
 //!   holds objects that need the same filaments, so only the plates of
 //!   multi-colour objects change filaments.
 //!
-//! An object too long for the bed is turned about Z until it lies on it
-//! (AG-SV-11) and has its plate for itself.
+//! An object that has no room on the bed as it is posed is turned about Z
+//! until it has (AG-SV-11); what fits only in the middle of the bed has its
+//! plate for itself.
 
 use std::path::Path;
 
@@ -19,7 +20,7 @@ use qoob3d_core::TriMesh;
 use qoob3d_core::export::bambu::{self, PRESETS, Presets, Project, ProjectObject, ProjectPart};
 use qoob3d_core::fs::write_atomic;
 use qoob3d_core::printer::{DEFAULT_PRINTER_ID, PrinterProfile};
-use qoob3d_core::project::{ARRANGE_GAP_MM, Placement, PrintPose, plates, turn_to_fit};
+use qoob3d_core::project::{Lying, Placement, PrintPose, lying, plates};
 use serde_json::{Value, json};
 
 use super::mesh_detail;
@@ -59,9 +60,7 @@ pub(crate) struct Printer {
 pub(crate) fn printer(id: Option<&str>) -> Result<Printer, String> {
     let id = id.unwrap_or(DEFAULT_PRINTER_ID);
     if let (Some(profile), Some(presets)) = (PrinterProfile::by_id(id), Presets::by_id(id)) {
-        // The exclusion zones of these printers are boxes at the origin.
-        let corner =
-            profile.exclude_area.iter().fold([0.0f32; 2], |c, p| [c[0].max(p[0]), c[1].max(p[1])]);
+        let corner = profile.corner_zone();
         Ok(Printer { bed: profile.size(), corner, height: profile.max_height_mm, presets })
     } else {
         let known: Vec<&str> = PRESETS.iter().map(|p| p.id).collect();
@@ -77,6 +76,8 @@ pub(crate) struct Posed {
     pub(crate) footprint: [f32; 2],
     /// Degrees it was turned about Z to lie on the bed (AG-SV-11).
     pub(crate) turned: Option<f64>,
+    /// It fits only in the middle of a plate for itself.
+    pub(crate) alone: bool,
 }
 
 /// A kit laid out on plates, before anything is written: the filament
@@ -129,7 +130,7 @@ pub(crate) fn plan(parts: &[Part], multicolor: bool, printer: &Printer) -> Resul
             })
         })
         .collect();
-    let alone: Vec<bool> = objects.iter().map(|o| o.turned.is_some()).collect();
+    let alone: Vec<bool> = objects.iter().map(|o| o.alone).collect();
     let placed = plates(&sizes, &groups, &alone, bed, printer.corner);
     Ok(Plan { slots, filaments, objects, placed })
 }
@@ -206,11 +207,7 @@ fn report(kit: &Kit<'_>, multicolor: bool, printer: &Printer, out: &Path) -> Val
                 })
                 .collect();
             if !place.fits {
-                warnings.push(format!(
-                    "{} ({:.0} x {:.0} mm) is larger than the bed of {:.0} x {:.0} mm and \
-                     fits at no turn about Z",
-                    o.name, o.footprint[0], o.footprint[1], bed[0], bed[1]
-                ));
+                warnings.push(no_room(o, printer));
             }
             let mut detail = json!({
                 "object": o.name,
@@ -280,6 +277,21 @@ fn report(kit: &Kit<'_>, multicolor: bool, printer: &Printer, out: &Path) -> Val
     })
 }
 
+/// The warning about an object that fits at no turn.
+fn no_room(object: &Posed, printer: &Printer) -> String {
+    let ([x, y], bed, corner) = (object.footprint, printer.bed, printer.corner);
+    let why = if x > bed[0] || y > bed[1] || corner == [0.0; 2] {
+        format!("is larger than the bed of {:.0} x {:.0} mm", bed[0], bed[1])
+    } else {
+        format!(
+            "has no room on the bed of {:.0} x {:.0} mm beside the {:.0} x {:.0} mm that stay \
+             empty at its front left corner",
+            bed[0], bed[1], corner[0], corner[1]
+        )
+    };
+    format!("{} ({x:.0} x {y:.0} mm) {why} and fits at no turn about Z", object.name)
+}
+
 /// The warning about the translucent ones of `filaments` (AG-SV-13): which
 /// material is translucent, the colour does not say.
 fn translucent_warning(filaments: &[[u8; 4]], printer: &Printer) -> Option<String> {
@@ -316,21 +328,19 @@ fn copies(name: &str, count: u32) -> impl Iterator<Item = String> + '_ {
 }
 
 /// The posed meshes of one object as they lie on the bed, their footprint
-/// and the turn: as they are if the footprint has room on the bed, else
-/// turned about Z until it has (AG-SV-11). What fits at no turn stays.
-fn laid(meshes: Vec<TriMesh>, printer: &Printer) -> (Vec<TriMesh>, [f32; 2], Option<f64>) {
+/// and how they lie (AG-SV-11). What fits at no turn stays as it is posed.
+fn laid(meshes: Vec<TriMesh>, printer: &Printer) -> (Vec<TriMesh>, [f32; 2], Lying) {
     let size = footprint(&meshes);
-    let room = printer.bed.map(|side| side - 2.0 * ARRANGE_GAP_MM);
-    if size[0] <= room[0] && size[1] <= room[1] {
-        return (meshes, size, None);
-    }
     let all: Vec<&TriMesh> = meshes.iter().collect();
-    let Some(deg) = turn_to_fit(&all, printer.bed, ARRANGE_GAP_MM, printer.corner) else {
-        return (meshes, size, None);
+    let as_posed = Lying { turned: None, alone: false };
+    let lies = lying(&all, size, printer.bed, printer.corner).unwrap_or(as_posed);
+    let Some(deg) = lies.turned else {
+        return (meshes, size, lies);
     };
     let turned = PrintPose { rotate: vec![([0.0, 0.0, 1.0], deg)], count: 1 }.apply_all(&all);
-    let size = footprint(&turned);
-    (turned, size, Some(deg))
+    // In a row a quarter turn swaps the sides, without the noise of the turn.
+    let size = if lies.alone { footprint(&turned) } else { [size[1], size[0]] };
+    (turned, size, lies)
 }
 
 /// Every part an object of its own, in its own pose.
@@ -340,14 +350,15 @@ fn apart(parts: &[Part], slots: &[usize], printer: &Printer) -> Vec<Posed> {
         .zip(slots)
         .flat_map(|(part, &slot)| {
             let pose = part.pose.clone().unwrap_or_default();
-            let (mut meshes, size, turned) = laid(vec![pose.apply(&part.mesh)], printer);
+            let (mut meshes, footprint, lies) = laid(vec![pose.apply(&part.mesh)], printer);
             let mesh = meshes.pop().unwrap_or_default();
             copies(&part.name, pose.count)
                 .map(move |name| Posed {
                     name,
                     meshes: vec![(part.name.clone(), mesh.clone(), slot)],
-                    footprint: size,
-                    turned,
+                    footprint,
+                    turned: lies.turned,
+                    alone: lies.alone,
                 })
                 .collect::<Vec<_>>()
         })
@@ -381,13 +392,19 @@ fn together(parts: &[Part], slots: &[usize], printer: &Printer) -> Result<Vec<Po
             let pose = host.pose.clone().unwrap_or_default();
             let mut together: Vec<&TriMesh> = vec![&host.mesh];
             together.extend(guests.iter().map(|(p, _)| &p.mesh));
-            let (posed, size, turned) = laid(pose.apply_all(&together), printer);
+            let (posed, footprint, lies) = laid(pose.apply_all(&together), printer);
             let names = std::iter::once((host.name.clone(), slot))
                 .chain(guests.iter().map(|(p, s)| (p.name.clone(), *s)));
             let meshes: Vec<(String, TriMesh, usize)> =
                 names.zip(posed).map(|((name, slot), mesh)| (name, mesh, slot)).collect();
             copies(&host.name, pose.count)
-                .map(|name| Posed { name, meshes: meshes.clone(), footprint: size, turned })
+                .map(|name| Posed {
+                    name,
+                    meshes: meshes.clone(),
+                    footprint,
+                    turned: lies.turned,
+                    alone: lies.alone,
+                })
                 .collect::<Vec<_>>()
         })
         .collect())

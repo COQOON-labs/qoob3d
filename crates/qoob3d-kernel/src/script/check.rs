@@ -57,7 +57,8 @@ pub struct CheckResult {
     pub expectations: Vec<Expectation>,
     /// The script error that ended the check.
     pub error: Option<ScriptError>,
-    /// Names asked from `part("Name")`, found or not.
+    /// Names asked from `part("Name")`, found or not, and the hosts whose
+    /// print pose was taken for a guest.
     pub parts_read: Vec<String>,
 }
 
@@ -83,11 +84,7 @@ impl Parts {
     /// The built shape of the part `name`; a check that asks is recorded
     /// as having read it.
     pub(super) fn shape(&self, name: &str) -> Rr<Shape> {
-        if self.active.get()
-            && let Some(check) = self.output.borrow_mut().checks.last_mut()
-        {
-            check.parts_read.push(name.to_owned());
-        }
+        self.read(name);
         if let Some(shape) = self.loaded.borrow().get(name) {
             return Ok(shape.clone());
         }
@@ -100,6 +97,16 @@ impl Parts {
         match out.shapes.iter().rev().find(|(n, _)| n == name) {
             Some((_, shape)) if out.parts.iter().any(|p| p.name == name) => Ok(shape.clone()),
             _ => Err(runtime(format!("part {name:?} is not built and current"))),
+        }
+    }
+
+    /// Records that the running check depends on the part `name`: it
+    /// becomes stale when that part changes (AG-CK-03).
+    pub(super) fn read(&self, name: &str) {
+        if self.active.get()
+            && let Some(check) = self.output.borrow_mut().checks.last_mut()
+        {
+            check.parts_read.push(name.to_owned());
         }
     }
 

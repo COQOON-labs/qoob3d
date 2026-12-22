@@ -55,19 +55,24 @@ impl Kind {
 #[derive(Debug, Clone)]
 pub(super) struct Problem {
     kind: Kind,
+    /// The size for one copy of the piece.
     size: f64,
+    /// How many copies have it: the total counts each.
+    copies: u32,
+    /// It cannot be printed so: worse than any size.
+    breaks_rule: bool,
     text: String,
 }
 
 impl Problem {
     pub(super) fn new(kind: Kind, size: f64, text: String) -> Self {
-        Self { kind, size, text }
+        Self { kind, size, copies: 1, breaks_rule: false, text }
     }
 }
 
-/// How a piece prints: support and starts on what is seen, its pose,
-/// terraces.
-pub(super) fn of_piece(name: &str, piece: &Piece) -> Vec<Problem> {
+/// How a piece that prints `copies` times prints: support and starts on
+/// what is seen, its pose, terraces.
+pub(super) fn of_piece(name: &str, piece: &Piece, copies: u32) -> Vec<Problem> {
     let mut all = Vec::new();
     let seen = piece.seen();
     if seen.overhang > 0.0 {
@@ -97,16 +102,16 @@ pub(super) fn of_piece(name: &str, piece: &Piece) -> Vec<Problem> {
         };
         let spelt =
             option(&best.rotate).map_or_else(|| "as modelled".to_owned(), |p| format!("pose: {p}"));
-        all.push(Problem::new(
-            Kind::PoseNotBest,
-            current.cost_mm2 - best.cost_mm2,
-            format!(
-                "{name}: its pose ranks {} of {} ({why}); the best, {spelt}, costs {:.1} mm²",
-                now + 1,
-                piece.candidates.len(),
-                best.cost_mm2
-            ),
-        ));
+        // A pose that breaks a rule may cost less than the best one.
+        let more = (current.cost_mm2 - best.cost_mm2).max(0.0);
+        let text = format!(
+            "{name}: its pose ranks {} of {} ({why}); the best, {spelt}, costs {:.1} mm²",
+            now + 1,
+            piece.candidates.len(),
+            best.cost_mm2
+        );
+        let breaks_rule = !current.rejected.is_empty();
+        all.push(Problem { breaks_rule, ..Problem::new(Kind::PoseNotBest, more, text) });
     } else if piece.candidates.first().is_some_and(|best| !best.rejected.is_empty()) {
         all.push(Problem::new(
             Kind::NoGoodPose,
@@ -128,6 +133,9 @@ pub(super) fn of_piece(name: &str, piece: &Piece) -> Vec<Problem> {
                 seen.stepped
             ),
         ));
+    }
+    for problem in &mut all {
+        problem.copies = copies;
     }
     all
 }
@@ -190,9 +198,12 @@ pub(super) fn unchecked(found: &Value) -> Vec<String> {
 }
 
 /// The problems by kind in the order they cost: `[{kind, count, total?,
-/// unit?, worst, more}]`, in each the largest first.
+/// unit?, worst, more}]`, in each what breaks a rule first, then the
+/// largest. The total counts every copy of a piece.
 pub(super) fn by_kind(mut all: Vec<Problem>) -> Vec<Value> {
-    all.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.size.total_cmp(&a.size)));
+    all.sort_by(|a, b| {
+        a.kind.cmp(&b.kind).then(b.breaks_rule.cmp(&a.breaks_rule)).then(b.size.total_cmp(&a.size))
+    });
     let mut kinds: Vec<Value> = Vec::new();
     for group in all.chunk_by(|a, b| a.kind == b.kind) {
         let kind = group[0].kind;
@@ -203,7 +214,7 @@ pub(super) fn by_kind(mut all: Vec<Problem>) -> Vec<Value> {
             "more": group.len().saturating_sub(WORST),
         });
         if let Some(unit) = kind.unit() {
-            let total: f64 = group.iter().map(|p| p.size).sum();
+            let total: f64 = group.iter().map(|p| p.size * f64::from(p.copies)).sum();
             entry["total"] = json!(super::rounded(total));
             entry["unit"] = json!(unit);
         }

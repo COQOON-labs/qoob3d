@@ -901,7 +901,8 @@ print(back.surface.bed_mm2);                  // 0.0: and it stands on an edge
 
 With the name of a part instead of a shape (in checks and throwaway scripts) the part is
 measured **in the print pose it declares** and with the faces it declares as seen, so a
-check cannot drift from the part. Options replace what the part declares. This is the check
+check cannot drift from the part. A part with `print_with` lies as its host does, so it is
+measured in the pose of its host. Options replace what the part declares. This is the check
 that holds a pose: nothing that is seen has terraces or support marks.
 
 ```rhai

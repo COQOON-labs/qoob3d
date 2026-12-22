@@ -127,6 +127,89 @@ fn ag_sc_25_the_volume_of_a_freeform_body_is_exact() {
     assert_rel(shape(&out, "c").volume(), std::f64::consts::PI * 100.0 * 40.0, VOL, "cylinder");
 }
 
+/// `/overlaps` (AG-SV-12) measures with [`qoob3d_kernel::script::common`]:
+/// it must see what the scripts' `common` sees.
+#[test]
+fn ag_sc_25_the_common_volume_of_an_overlap_is_measured_like_common_in_scripts() {
+    let common = |out: &RunOutput| {
+        qoob3d_kernel::script::common(shape(out, "a"), shape(out, "b")).expect("common")
+    };
+    // A copy 0.00001 mm higher shares all but that with the hull; the exact
+    // operation finds nothing.
+    let out =
+        run_ok(&format!("{HULL}\nshow(hull, \"a\"); show(hull.move(0.0, 0.0, 0.00001), \"b\");"));
+    let (volume, bounds) = common(&out);
+    assert_rel(volume, shape(&out, "a").volume(), 1e-5, "nearly the same place");
+    let (min, max) = bounds.expect("a box around the common volume");
+    assert!((max[2] - min[2] - 60.0).abs() < 0.01, "the whole height: {min:?}..{max:?}");
+
+    // Here the tolerant operation finds nothing: a slab that begins
+    // 0.00002 mm above the bottom of a loft. Its lower 10 mm lie between a
+    // section of 40 x 20 mm and one of 60 mm diameter.
+    let out = run_ok(
+        "show(loft([rect(40, 20).at_z(0), circle(30).at_z(20), \
+           rounded_rect(46, 24, 7).at_z(40)], #{ smooth: true }), \"a\");\n\
+         show(box(200.0, 200.0, 10.0).move(0.0, 0.0, 0.00002), \"b\");",
+    );
+    let volume = common(&out).0;
+    assert!((8000.0 * 0.9..28_274.0).contains(&volume), "the slab cuts the loft: {volume}");
+
+    // One of them finds only a part, or too much: near coinciding faces
+    // decide. What is right shows with the second body 0.004 mm away from
+    // that place, where nothing coincides.
+    let mixed = "loft([rect(40, 20).at_z(0), circle(30).at_z(20), \
+         rounded_rect(46, 24, 7).at_z(40)], #{ smooth: true })";
+    let round = "loft([circle(20).at_z(0), circle(30).at_z(20), circle(26).at_z(40), \
+         circle(10).at_z(60)], #{ smooth: true })";
+    let bar = "box(4, 60, 60).move(0, 45, 0)";
+    for (what, a, b) in [
+        // The tolerant operation finds the cube only, not the slab.
+        (
+            "two bodies",
+            format!("union([{mixed}, box(5, 5, 5).move(60, 0, 0)])"),
+            "box(200.0, 200.0, 10.0).move(0.0, 0.0, 0.00002)".to_owned(),
+        ),
+        // The exact one finds two and a half times what is there.
+        (
+            "too much",
+            round.to_owned(),
+            format!("(box(200.0, 200.0, 10.0).move(0.0, 0.0, 20.00002) + {bar})"),
+        ),
+        // Both miss nearly all of a mirrored copy.
+        ("a mirrored copy", mixed.to_owned(), format!("{mixed}.mirror(\"yz\")")),
+    ] {
+        let out = run_ok(&format!(
+            "let a = {a};\nlet b = {b};\nshow(a, \"a\"); show(b, \"b\");\n\
+             show(common(a, b.move(0.002, 0.002, 0.004)), \"clear\");"
+        ));
+        let clear = shape(&out, "clear").volume();
+        assert!(clear > 5000.0, "{what}: {clear}");
+        assert_rel(common(&out).0, clear, 2e-3, what);
+    }
+
+    // Moving a body aside must part its faces at every slope, the one of a
+    // 3-4-5 triangle too.
+    for angle in [0.0, -53.130_102_354_155_98] {
+        let out = run_ok(&format!(
+            "let a = {mixed};\nlet b = box(30, 60, 30);\n\
+             show(a.rotate(\"y\", {angle:?}), \"a\");\n\
+             show(b.move(0.0, 0.0, 0.00002).rotate(\"y\", {angle:?}), \"b\");\n\
+             show(common(a, b.move(0.0, 0.0, 0.004)), \"clear\");"
+        ));
+        let clear = shape(&out, "clear").volume();
+        assert!(clear > 20_000.0, "{clear}");
+        assert_rel(common(&out).0, clear, 2e-3, &format!("turned by {angle}"));
+    }
+
+    // Bodies that only touch, or are apart, share nothing.
+    for z in [-3.0, -4.0] {
+        let out = run_ok(&format!(
+            "{HULL}\nshow(hull, \"a\"); show(box(9, 9, 3).move(0, 0, {z}), \"b\");"
+        ));
+        assert_eq!(common(&out), (0.0, None), "a box with its floor at {z}");
+    }
+}
+
 #[test]
 fn ag_sc_25_cuts_of_a_freeform_body_add_up_and_are_valid() {
     // Slabs between and exactly at the section planes of the loft (where
@@ -1002,4 +1085,48 @@ fn ag_sc_41_print_report_of_a_part_takes_its_pose_and_its_visible_faces() {
     assert_eq!(out.printed[1], "true");
     let e = run_err("print_report(\"Nothing\");");
     assert!(e.to_string().contains("part \"Nothing\" is not built and current"), "{e}");
+}
+
+/// A part that prints inside its host (`print_with`) lies as the host does,
+/// as in the tool `print_report`; its seen faces stay its own.
+#[test]
+fn ag_sc_41_print_report_of_a_guest_takes_the_pose_of_its_host() {
+    use qoob3d_kernel::script::CheckOptions;
+    let guest = format!(
+        "part(\"Guest\", #{{ print_with: \"Host\", visible: #{{ facing: \"+z\", within: 30 }} }}, \
+         |deps| {RAMP});\n"
+    );
+    let host = |options: &str| format!("part(\"Host\", #{{ {options} }}, |deps| box(5, 5, 5));\n");
+    let asks = "let r = print_report(\"Guest\");\n\
+         print(r.visible.top_mm2); print(r.visible.stepped_mm2);\n\
+         print(print_report(\"Guest\", #{ rotate: [\"z\", 0] }).visible.stepped_mm2);";
+    let posed = host("pose: #{ rotate: [\"y\", 10] }");
+    let level = |out: &RunOutput| {
+        assert_rel(printed(out, 0), RAMP_SLOPE, 1e-5, "in the pose of the host the slope is level");
+        assert_eq!(out.printed[1], "0.0", "and has no steps");
+        assert_rel(printed(out, 2), RAMP_SLOPE, 1e-5, "the option replaces the pose");
+    };
+    let out = run_ok(&format!("{posed}{guest}{asks}"));
+    level(&out);
+    // A host without a pose prints as it is modelled, and so does its guest.
+    let bare = run_ok(&format!("{}{guest}{asks}", host("")));
+    assert_rel(printed(&bare, 1), RAMP_SLOPE, 1e-5, "as modelled the slope is stepped");
+
+    // In a check of a project; the check depends on the pose of the host,
+    // so it has read the host as well (it becomes stale with it).
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("script-robust");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let brep = folder.join("guest.brep");
+    shape(&out, "Guest").write_brep(&brep).expect("write brep");
+    let check = CheckOptions {
+        built: [("Guest".to_owned(), brep)].into(),
+        declared: out.parts.clone(),
+        only: None,
+    };
+    let source = format!("check(\"finish\", || {{\n{asks}\n}});");
+    let out = run(&source, &RunOptions { check, ..RunOptions::default() }).expect("the check");
+    level(&out);
+    for part in ["Guest", "Host"] {
+        assert!(out.checks[0].parts_read.contains(&part.to_owned()), "the check read {part}");
+    }
 }

@@ -2,7 +2,8 @@
 //! prints in, and how the parts of a kit are spread over the plates of a
 //! slicer project.
 
-use super::pose::ARRANGE_GAP_MM;
+use super::pose::{ARRANGE_GAP_MM, fits_centred, turn_to_fit};
+use crate::mesh::TriMesh;
 
 /// The colour names scripts may use instead of `#RRGGBB`: the sixteen basic
 /// web colours, `orange` and `grey`, each with its opacity (255: opaque),
@@ -53,6 +54,42 @@ pub fn color_text([r, g, b, a]: [u8; 4]) -> String {
     }
 }
 
+/// How an object lies on a bed of its size (AG-SV-11).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lying {
+    /// Degrees it is turned about Z, if it is.
+    pub turned: Option<f64>,
+    /// Its box has no room in the rows of [`plates`]: it needs a plate for
+    /// itself and lies in its middle, where its outline has room.
+    pub alone: bool,
+}
+
+/// How an object of `meshes` with the extents `size` (x, y, mm) lies on
+/// `bed` with the empty zone `corner`: as it is if a row of an empty plate
+/// has room for it, else after a quarter turn, else in the middle of a
+/// plate for itself, turned only if it must be. `None` if it has no room
+/// at any turn. The one rule for the plates and for the poses that are
+/// judged by them (AG-PR-03).
+pub fn lying(
+    meshes: &[&TriMesh],
+    [w, d]: [f32; 2],
+    bed: [f32; 2],
+    corner: [f32; 2],
+) -> Option<Lying> {
+    let in_a_row = |size: [f32; 2]| plates(&[size], &[0], &[false], bed, corner)[0].fits;
+    if in_a_row([w, d]) {
+        return Some(Lying { turned: None, alone: false });
+    }
+    if in_a_row([d, w]) {
+        return Some(Lying { turned: Some(90.0), alone: false });
+    }
+    if fits_centred(meshes, bed, ARRANGE_GAP_MM, corner) {
+        return Some(Lying { turned: None, alone: true });
+    }
+    let deg = turn_to_fit(meshes, bed, ARRANGE_GAP_MM, corner)?;
+    Some(Lying { turned: Some(deg), alone: true })
+}
+
 /// Where one footprint of a kit lies.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
@@ -87,9 +124,9 @@ struct Plate {
 /// footprints are placed first, in rows from the front left corner.
 /// `corner` (width, depth) is a zone at the front left corner that stays
 /// empty, as printers have it for purging; `[0, 0]` for none. A footprint
-/// marked in `alone` has a plate for itself, centred: an object turned to
-/// lie on the bed (AG-SV-11), whose box may cover the corner zone its
-/// outline stays clear of.
+/// marked in `alone` has a plate for itself, centred: an object that lies
+/// so ([`Lying::alone`]), whose box may cover the corner zone its outline
+/// stays clear of.
 pub fn plates(
     sizes: &[[f32; 2]],
     groups: &[usize],

@@ -12,14 +12,17 @@
 //!
 //! [`Hashes::known`] never waits for a large file: `/status` and `/mesh`
 //! use it, and a file above [`INLINE_BYTES`] that is not remembered goes to
-//! one background thread. Builds, checks and the review gate use
-//! [`Hashes::digest`], which hashes what it needs.
+//! one background thread. It answers with the last digest of a file that
+//! was too young to be remembered (one from the future always is) and
+//! hashes it once more when it is old enough. Builds, checks and the
+//! review gate use [`Hashes::digest`], which hashes what it needs.
 //!
 //! [`Hashes::key`] remembers the cache key of every part with its inputs:
 //! `/status` asks for 100 and more keys every poll, and a key is hashed
 //! again only when an input changed.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -54,6 +57,21 @@ impl Stamp {
     }
 }
 
+/// What the last reading of a file gave.
+#[derive(Clone, Copy)]
+struct Reading {
+    stamp: Stamp,
+    /// `None`: it could not be read.
+    digest: Option<FileDigest>,
+    /// The file was old enough for its digest to be trusted.
+    settled: bool,
+}
+
+/// Whether the content of `path` can be read now.
+fn readable(path: &Path) -> bool {
+    std::fs::File::open(path).and_then(|mut file| file.read(&mut [0])).is_ok()
+}
+
 /// The modules a file imports literally, with the stamps of the file and of
 /// those modules when they were scanned.
 struct Imports {
@@ -71,7 +89,7 @@ struct Queue {
 #[derive(Default)]
 pub(crate) struct Hashes {
     /// By absolute path.
-    digests: Mutex<HashMap<PathBuf, (Stamp, FileDigest)>>,
+    digests: Mutex<HashMap<PathBuf, Reading>>,
     /// By path relative to the project.
     imports: Mutex<HashMap<PathBuf, Imports>>,
     queue: Mutex<Queue>,
@@ -85,8 +103,13 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Hashes {
+    /// The last reading of `path`, if the file still has this `stamp`.
+    fn last(&self, path: &Path, stamp: Stamp) -> Option<Reading> {
+        guard(&self.digests).get(path).filter(|r| r.stamp == stamp).copied()
+    }
+
     fn remembered(&self, path: &Path, stamp: Stamp) -> Option<FileDigest> {
-        guard(&self.digests).get(path).filter(|(s, _)| *s == stamp).map(|(_, d)| *d)
+        self.last(path, stamp).filter(|r| r.settled).and_then(|r| r.digest)
     }
 
     /// The digest of `path` (absolute), hashed now if it is not remembered.
@@ -100,7 +123,7 @@ impl Hashes {
     }
 
     /// The digest of `path` without waiting for a large file: `None` while
-    /// it is hashed in the background.
+    /// it is hashed in the background for the first time.
     pub(crate) fn known(self: &Arc<Self>, path: &Path) -> Option<FileDigest> {
         let Some(stamp) = Stamp::of(path) else {
             return Some(file_digest(&[]));
@@ -111,21 +134,32 @@ impl Hashes {
         if stamp.size <= INLINE_BYTES {
             return Some(self.hash(path));
         }
-        self.schedule(path);
-        None
+        match self.last(path, stamp) {
+            Some(Reading { digest: Some(digest), .. }) => {
+                if stamp.settled(SystemTime::now()) {
+                    self.schedule(path);
+                }
+                Some(digest)
+            }
+            Some(_) if !readable(path) => Some(file_digest(&[])),
+            _ => {
+                self.schedule(path);
+                None
+            }
+        }
     }
 
     fn hash(&self, path: &Path) -> FileDigest {
+        let before = Stamp::of(path);
         let start = SystemTime::now();
-        let Ok(digest) = read_digest(path) else {
-            return file_digest(&[]);
-        };
-        // The stamp after reading: a write during the read makes it younger
-        // than `start`, and the digest is not remembered.
-        if let Some(stamp) = Stamp::of(path).filter(|s| s.settled(start)) {
-            guard(&self.digests).insert(path.to_owned(), (stamp, digest));
+        let digest = read_digest(path).ok();
+        // The same stamp after reading, else it was written meanwhile and
+        // the digest belongs to neither.
+        if let Some(stamp) = Stamp::of(path).filter(|after| before == Some(*after)) {
+            let reading = Reading { stamp, digest, settled: stamp.settled(start) };
+            guard(&self.digests).insert(path.to_owned(), reading);
         }
-        digest
+        digest.unwrap_or_else(|| file_digest(&[]))
     }
 
     fn schedule(self: &Arc<Self>, path: &Path) {
