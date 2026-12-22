@@ -367,6 +367,12 @@ impl Service {
         TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).ok();
     }
 
+    /// Stops the service on its own account, with the reason in the log.
+    fn stop_as(&self, reason: &str) {
+        tracing::info!(dir = %self.dir.display(), reason, "the project service stops");
+        self.stop();
+    }
+
     /// Stops the service after `idle` without requests and without jobs
     /// (WS-PRE-05); a job that ends starts the idle time anew. And stops
     /// it once its executable was replaced and neither a job nor a request
@@ -378,8 +384,7 @@ impl Service {
         while !self.stopping.load(Ordering::SeqCst) {
             std::thread::sleep(IDLE_TICK.min(idle));
             if self.moved() {
-                tracing::info!(dir = %self.dir.display(), "the project folder was moved, stopping");
-                self.stop();
+                self.stop_as("the project folder was moved");
                 continue;
             }
             if self.lock().jobs.values().any(|j| !j.state.finished()) {
@@ -387,14 +392,12 @@ impl Service {
                 continue;
             }
             if self.pool.replaced() && self.answering.load(Ordering::SeqCst) == 0 {
-                tracing::info!("the qoob3d executable was replaced, stopping for the new one");
-                self.stop();
+                self.stop_as("the qoob3d executable was replaced");
                 continue;
             }
             let last = *self.last_request.lock().unwrap_or_else(PoisonError::into_inner);
             if last.max(quiet_since).elapsed() >= idle {
-                tracing::info!(idle_s = idle.as_secs_f64(), "project service idle, stopping");
-                self.stop();
+                self.stop_as("nothing to do for the idle time");
             }
         }
     }

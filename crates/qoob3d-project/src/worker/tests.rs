@@ -63,11 +63,13 @@ fn walk(rel: &str, out: &mut Vec<String>) {
 /// `name version source` of every package the kernel depends on, normal or
 /// build dependency, transitively (the dev dependencies of a workspace
 /// member are no input of the kernel), as cargo itself resolves them for
-/// building.
+/// building on this machine: a package of another platform only may not be
+/// downloaded, and without the network cargo then answers nothing at all.
 fn resolved_kernel_dependencies() -> BTreeSet<String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let out = std::process::Command::new(cargo)
         .args(["metadata", "--format-version", "1", "--offline", "--locked"])
+        .args(["--filter-platform", "host-tuple"])
         .current_dir(root())
         .output()
         .expect("run cargo metadata");

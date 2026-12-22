@@ -385,6 +385,30 @@ fn ag_mc_02_tools_list_names_exactly_the_tools_with_described_schemas() {
     mcp.finish();
 }
 
+/// A misnamed argument used to be dropped: `pose_candidates {part: "B"}`
+/// ranked all parts as if none had been asked for.
+#[test]
+fn ag_mc_02_an_unknown_argument_is_refused_with_the_known_ones() {
+    let p = small_project("mcp-unknown-argument");
+    let mut mcp = Mcp::open(&p);
+    let ranked = mcp.call("pose_candidates", &json!({"part": "B"}));
+    ranked.refused(&["pose_candidates", "\\\"part\\\"", "parts", "source"], "part for parts");
+    assert_eq!(ranked.error_kind(), "bad_request", "{}", ranked.envelope);
+
+    // Every tool refuses, and its schema says so beforehand. The unknown
+    // name comes before a missing one: it is mostly the reason for it.
+    let listed = mcp.result("tools/list", &json!({}))["tools"].clone();
+    for tool in listed.as_array().into_iter().flatten() {
+        let name = tool["name"].as_str().unwrap_or_default();
+        let closed = &tool["inputSchema"]["additionalProperties"];
+        assert_eq!(closed, &json!(false), "{name}: {closed}");
+        let answer = mcp.call(name, &json!({"no_such_argument": 1}));
+        answer.refused(&[name, "no_such_argument"], name);
+        assert_eq!(answer.error_kind(), "bad_request", "{}", answer.envelope);
+    }
+    mcp.finish();
+}
+
 #[test]
 fn ag_mc_02_every_tool_answers_with_the_envelope() {
     let p = small_project("mcp-tools");

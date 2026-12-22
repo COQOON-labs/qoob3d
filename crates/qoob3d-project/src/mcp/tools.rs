@@ -1009,7 +1009,8 @@ pub(super) fn list(workspace: bool) -> Value {
             json!({
                 "name": name,
                 "description": description,
-                "inputSchema": {"type": "object", "properties": properties, "required": required},
+                "inputSchema": {"type": "object", "properties": properties, "required": required,
+                    "additionalProperties": false},
             })
         })
         .collect();
@@ -1059,6 +1060,24 @@ fn warned((result, warnings): (Value, Vec<String>)) -> Reply {
     Reply::Warned(result, warnings)
 }
 
+/// Refuses a call with an argument the tool does not know (AG-MC-02: dropped
+/// silently, `part` for `parts` would mean all parts) or without one it
+/// needs. The unknown one first: it is mostly the reason for the missing one.
+fn accepted(name: &str, declared: &[&Arg], args: &Value) -> Result<(), Refusal> {
+    let mut given = args.as_object().into_iter().flat_map(Map::keys);
+    if let Some(unknown) = given.find(|key| declared.iter().all(|arg| arg.0 != key.as_str())) {
+        let known: Vec<&str> = declared.iter().map(|arg| arg.0).collect();
+        let known = if known.is_empty() { "none".to_owned() } else { known.join(", ") };
+        return Err(bad_request(format!(
+            "{name}: unknown argument {unknown:?}; the tool takes: {known}"
+        )));
+    }
+    match declared.iter().find(|arg| arg.2 && args[arg.0].is_null()) {
+        Some(arg) => Err(bad_request(format!("{name}: the argument {:?} is missing", arg.0))),
+        None => Ok(()),
+    }
+}
+
 /// The arguments `keys` that are present, as a request body.
 fn pick(args: &Value, keys: &[&str]) -> Value {
     let present = keys.iter().filter(|k| !args[**k].is_null());
@@ -1079,11 +1098,7 @@ impl Server {
         let none = json!({});
         let args = if params["arguments"].is_null() { &none } else { &params["arguments"] };
         let start = Instant::now();
-        let missing = declared.iter().find(|a| a.2 && args[a.0].is_null());
-        let reply = match missing {
-            Some(arg) => Err(bad_request(format!("{name}: the argument {:?} is missing", arg.0))),
-            None => self.dispatch(name, args),
-        };
+        let reply = accepted(name, &declared, args).and_then(|()| self.dispatch(name, args));
         let warned = |result: Value, warnings: Vec<String>| {
             json!({"ok": true, "duration_s": start.elapsed().as_secs_f64(), "warnings": warnings,
                 "result": result})
