@@ -56,7 +56,11 @@ pub(crate) fn of(status: &Value) -> Value {
 
 impl Service {
     /// Writes the summary if it differs from `last`; the summary written.
+    /// None at the old place of a moved folder (WS-PRE-08).
     pub(crate) fn write_summary(&self, last: Option<&Value>) -> Option<Value> {
+        if self.moved() {
+            return None;
+        }
         let summary = of(&self.status());
         if last == Some(&summary) {
             return None;

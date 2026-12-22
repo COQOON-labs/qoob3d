@@ -10,7 +10,7 @@ topic gets a new file: copy `docs/adr/0000-template.md`, take the next free numb
 | ADR | Title | Status | Date | Crates |
 | --- | --- | --- | --- | --- |
 | [ADR-0001](0001-documentation-adrs-and-repository-language.md) | Decisions live in about 15 topic ADRs that are updated in place, the repository is English, and xtask checks the documentation | accepted | 2026-11-23 | xtask, qoob3d-app |
-| [ADR-0002](0002-fdm-printing-as-product-focus.md) | QOOB3D is primarily a design tool for FDM printing; in trade-offs the path design → slicer → print wins | accepted | 2026-11-23 | qoob3d-core, qoob3d-kernel, qoob3d-app |
+| [ADR-0002](0002-fdm-printing-as-product-focus.md) | QOOB3D is primarily a design tool for FDM printing; in trade-offs the path design → slicer → print wins | accepted | 2026-11-23 | qoob3d-core, qoob3d-kernel, qoob3d-project, qoob3d-app |
 | [ADR-0004](0004-occt-integration.md) | OCCT 7.8.1 is built from source and linked statically through a minimal opencascade-sys fork; all OCCT calls go through our own exception-safe cxx wrappers | accepted | 2026-11-23 | qoob3d-kernel |
 | [ADR-0006](0006-coordinate-system-z-up-mm.md) | World coordinates are right-handed with +Z up and the XY plane as print bed; the only unit is the millimetre | accepted | 2026-11-23 | qoob3d-core, qoob3d-kernel, qoob3d-render, qoob3d-app |
 | [ADR-0008](0008-camera-navigation-and-picking.md) | The viewport uses a quaternion orbit camera navigated like Fusion 360, orbits around the model point under the cursor found by a CPU raycast, and left drag orbits by default | accepted | 2026-11-23 | qoob3d-core, qoob3d-render, qoob3d-app |
@@ -25,6 +25,7 @@ topic gets a new file: copy `docs/adr/0000-template.md`, take the next free numb
 | [ADR-0054](0054-project-workspace-tasks-checks-mcp.md) | The project folder is the shared workspace of human and agent, with a task inbox, checks as the review gate and MCP as the agent's main interface | accepted | 2026-11-23 | qoob3d-core, qoob3d-kernel, qoob3d-project, qoob3d-app |
 | [ADR-0055](0055-project-service-internals.md) | The project service runs once per folder under a file lock, talks to its workers in framed JSON lines, never evaluates user scripts itself and accepts only local requests with a per-start token | accepted | 2026-11-23 | qoob3d-core, qoob3d-kernel, qoob3d-project |
 | [ADR-0057](0057-workbench-agents-and-claude-accounts.md) | The app is a workbench over many projects and runs Claude agents through the human's own installed Claude Code, one config folder per account, without ever handling credentials | accepted | 2026-11-27 | qoob3d-project, qoob3d-app |
+| [ADR-0058](0058-photo-camera.md) | The camera of a photo is read from its EXIF data and solved from point pairs with our own code; model and photo are compared in pictures and in numbers | accepted | 2026-12-10 | qoob3d-core, qoob3d-project, qoob3d-app |
 <!-- adr-index:end -->
 
 ## Former numbers

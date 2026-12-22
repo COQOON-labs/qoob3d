@@ -330,6 +330,21 @@ fn transform(function: &'static str, s: &Shape, kind: u32, params: &[f64]) -> Rr
     made(function, ffi::qoob3d_transform(s.get(), kind, params))
 }
 
+/// The normal of the plane `"xy"`, `"xz"` or `"yz"` through the origin.
+pub(super) fn plane_normal(plane: &str) -> Option<[f64; 3]> {
+    match plane {
+        "xy" => Some([0.0, 0.0, 1.0]),
+        "xz" => Some([0.0, 1.0, 0.0]),
+        "yz" => Some([1.0, 0.0, 0.0]),
+        _ => None,
+    }
+}
+
+/// The mirror image of `s` through the plane with `normal` at the origin.
+pub(super) fn mirrored(s: &Shape, normal: [f64; 3]) -> Rr<Shape> {
+    transform("mirror", s, MIRROR, &normal)
+}
+
 fn primitive(function: &'static str, kind: u32, dims: &[f64]) -> Rr<Shape> {
     made(function, ffi::qoob3d_primitive(kind, dims))
 }
@@ -516,17 +531,12 @@ fn register_transforms(engine: &mut Engine) {
         transform("rotate", &s, ROTATE, &[x, y, z, angle])
     });
     engine.register_fn("mirror", |s: Shape, plane: &str| -> Rr<Shape> {
-        let normal = match plane {
-            "xy" => [0.0, 0.0, 1.0],
-            "xz" => [0.0, 1.0, 0.0],
-            "yz" => [1.0, 0.0, 0.0],
-            other => {
-                return Err(runtime(format!(
-                    "mirror: plane must be \"xy\", \"xz\" or \"yz\", got {other:?}"
-                )));
-            }
+        let Some(normal) = plane_normal(plane) else {
+            return Err(runtime(format!(
+                "mirror: plane must be \"xy\", \"xz\" or \"yz\", got {plane:?}"
+            )));
         };
-        transform("mirror", &s, MIRROR, &normal)
+        mirrored(&s, normal)
     });
     engine.register_fn("scale", |s: Shape, f: Dynamic| -> Rr<Shape> {
         transform("scale", &s, SCALE, &[positive(&f, "scale: f")?])

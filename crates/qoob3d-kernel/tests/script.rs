@@ -1166,6 +1166,10 @@ const API: &[&str] = &[
     "step_names",
     // Lettering (AG-SC-38).
     "text",
+    // Wall thickness (AG-SC-39).
+    "thin_walls",
+    // Print report (AG-SC-41).
+    "print_report",
 ];
 
 #[test]

@@ -148,3 +148,90 @@ fn ws_pre_01_a_remembered_key_follows_every_change_of_its_inputs() {
     // By part: another part with the same inputs has the same key.
     assert_eq!(hashes.key("deck", &a), cache_key(&a));
 }
+
+/// Asks for `file` until its digest is known; at most 10 s.
+fn wait_known(hashes: &Arc<Hashes>, file: &Path) -> qoob3d_core::project::FileDigest {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(digest) = hashes.known(file) {
+            return digest;
+        }
+        assert!(Instant::now() < deadline, "never known: {}", file.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ws_pre_01_a_large_file_from_the_future_is_known_and_not_hashed_forever() {
+    // A copy from a machine with another clock: never older than its
+    // reading, so its digest is not trusted. `/status` must still end.
+    let dir = folder("future");
+    let hashes = Arc::new(Hashes::default());
+    let file = dir.join("large.stl");
+    let mut bytes = vec![7u8; usize::try_from(INLINE_BYTES).expect("fits") + 1];
+    let tomorrow = SystemTime::now() + Duration::from_secs(86_400);
+    write(&file, &bytes, tomorrow);
+    assert_eq!(hashes.known(&file), None, "hashed in the background first");
+    assert_eq!(wait_known(&hashes, &file), file_digest(&bytes));
+    for _ in 0..3 {
+        assert_eq!(hashes.known(&file), Some(file_digest(&bytes)));
+        assert_eq!(hashes.pending(), Vec::<PathBuf>::new(), "nothing is hashed again");
+    }
+    // A build does not trust it: same size and time, other bytes.
+    bytes[0] = 8;
+    write(&file, &bytes, tomorrow);
+    assert_eq!(hashes.digest(&file), file_digest(&bytes));
+    // Another time is another file.
+    bytes[0] = 9;
+    write(&file, &bytes, tomorrow + Duration::from_secs(5));
+    assert_eq!(wait_known(&hashes, &file), file_digest(&bytes));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn ws_pre_01_a_large_file_written_just_now_is_hashed_once_more_when_it_settled() {
+    let dir = folder("settles");
+    let hashes = Arc::new(Hashes::default());
+    let file = dir.join("large.stl");
+    let mut bytes = vec![1u8; usize::try_from(INLINE_BYTES).expect("fits") + 1];
+    let now = SystemTime::now();
+    write(&file, &bytes, now);
+    assert_eq!(wait_known(&hashes, &file), file_digest(&bytes));
+    // Written again within the resolution of the timestamp (the racy case):
+    // found once the file is older than that.
+    bytes[0] = 2;
+    write(&file, &bytes, now);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hashes.known(&file) != Some(file_digest(&bytes)) {
+        assert!(Instant::now() < deadline, "the second write was never seen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn ws_pre_01_a_large_file_that_cannot_be_read_is_known_as_empty() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = folder("unreadable");
+    let hashes = Arc::new(Hashes::default());
+    let file = dir.join("large.stl");
+    let bytes = vec![7u8; usize::try_from(INLINE_BYTES).expect("fits") + 1];
+    write(&file, &bytes, ago(60));
+    let allow = |mode| {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    allow(0o000);
+    if std::fs::File::open(&file).is_err() {
+        // Not as root, who reads everything.
+        assert_eq!(wait_known(&hashes, &file), file_digest(b""), "as Hashes::digest says");
+        assert_eq!(hashes.pending(), Vec::<PathBuf>::new(), "and nothing waits for it");
+    }
+    // Readable again, with the same size and time.
+    allow(0o600);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hashes.known(&file) != Some(file_digest(&bytes)) {
+        assert!(Instant::now() < deadline, "the file is readable again");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

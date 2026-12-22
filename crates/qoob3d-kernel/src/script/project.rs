@@ -1,6 +1,8 @@
 //! Project parts and target values in scripts (docs/requirements/agent.md
 //! AG-PJ-02/03, §2.1, ADR-0053): `part("Name", #{ depends: [..] }, |deps| …)`
-//! and `value("id")`.
+//! and `value("id")`. The part option `mirror` declares a second part, the
+//! mirror image of the first (AG-PJ-08); `visible` and `hidden` say which
+//! of its faces are seen (AG-PJ-09).
 //!
 //! [`PartMode`] decides what `part` does: build every part in order (plain
 //! script runs), only record the declarations (discovery in a worker,
@@ -14,9 +16,9 @@ use std::rc::Rc;
 
 use rhai::{Array, Dynamic, Engine, FnPtr, Map, NativeCallContext};
 
-use super::api::{Rr, runtime};
+use super::api::{Rr, mirrored, plane_normal, runtime};
 use super::{RunOptions, RunOutput, Shape, read_brep};
-use qoob3d_core::project::PrintPose;
+use qoob3d_core::project::{FaceRule, Faces, PrintPose};
 
 /// What `part(name, options, closure)` does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,12 +42,18 @@ pub struct DeclaredPart {
     pub depends: Vec<String>,
     /// How it lies on the bed for printing (`pose` option, AG-PJ-06).
     pub print: Option<PrintPose>,
-    /// Its colour as `#RRGGBB` (`color` option, AG-PJ-07): shown in pictures,
-    /// a filament in a slicer project.
+    /// Its colour as `#RRGGBB`, or `#RRGGBBAA` if it is translucent (`color`
+    /// option, AG-PJ-07, AG-PJ-10): shown in pictures, a filament in a
+    /// slicer project.
     pub color: Option<String>,
     /// The part it prints with as one multi-colour object (`print_with`
     /// option, AG-PJ-07).
     pub print_with: Option<String>,
+    /// Which of its faces are seen (`visible` and `hidden` options,
+    /// AG-PJ-09).
+    pub faces: Faces,
+    /// The kits it is a piece of (`kit` option, AG-KT-01).
+    pub kits: Vec<String>,
 }
 
 pub(super) fn register(engine: &mut Engine, output: &Rc<RefCell<RunOutput>>, options: &RunOptions) {
@@ -67,27 +75,77 @@ pub(super) fn register(engine: &mut Engine, output: &Rc<RefCell<RunOutput>>, opt
             let depends = depends(name, &opts)?;
             let print = print_pose(name, &opts)?;
             let (color, print_with) = (color(name, &opts)?, print_with(name, &opts)?);
-            declared.borrow_mut().parts.push(DeclaredPart {
+            let mirror = mirror(name, &opts)?;
+            let original = DeclaredPart {
                 name: name.to_owned(),
                 depends: depends.clone(),
                 print,
                 color,
                 print_with,
-            });
-            let deps = match &mode {
-                PartMode::Declare => return Ok(()),
-                PartMode::One { name: wanted, .. } if wanted != name => return Ok(()),
-                PartMode::One { deps: files, .. } => from_files(name, &depends, files)?,
-                PartMode::All => built_before(name, &depends, &declared.borrow())?,
+                faces: faces(&format!("part {name:?}"), &opts)?,
+                kits: kits(name, &opts)?,
+            };
+            let counterpart = mirror.as_ref().map(|mirror| mirror.part(&original));
+            declared.borrow_mut().parts.extend(std::iter::once(original).chain(counterpart));
+            let deps = match (&mode, &mirror) {
+                (PartMode::Declare, _) => return Ok(()),
+                // The counterpart alone: the mirror image of the built
+                // original, its closure does not run again.
+                (PartMode::One { name: wanted, deps: files }, Some(mirror))
+                    if *wanted == mirror.name =>
+                {
+                    let original = from_files(&mirror.name, &[name.to_owned()], files)?
+                        .remove(name)
+                        .and_then(Dynamic::try_cast::<Shape>)
+                        .ok_or_else(|| runtime(format!("part {name:?} was not built")))?;
+                    let shape = mirrored(&original, mirror.normal)?;
+                    declared.borrow_mut().shapes.push((mirror.name.clone(), shape));
+                    return Ok(());
+                }
+                (PartMode::One { name: wanted, .. }, _) if wanted != name => return Ok(()),
+                (PartMode::One { deps: files, .. }, _) => from_files(name, &depends, files)?,
+                (PartMode::All, _) => built_before(name, &depends, &declared.borrow())?,
             };
             let result: Dynamic = build.call_within_context(&ctx, (deps,))?;
             let shape = result.try_cast::<Shape>().ok_or_else(|| {
                 runtime(format!("part {name:?}: the closure must return a shape"))
             })?;
-            declared.borrow_mut().shapes.push((name.to_owned(), shape));
+            let counterpart = match (&mode, &mirror) {
+                (PartMode::All, Some(mirror)) => {
+                    Some((mirror.name.clone(), mirrored(&shape, mirror.normal)?))
+                }
+                _ => None,
+            };
+            let mut output = declared.borrow_mut();
+            output.shapes.push((name.to_owned(), shape));
+            output.shapes.extend(counterpart);
             Ok(())
         },
     );
+}
+
+/// `options.kit`: one kit name or an array of them (AG-KT-01).
+fn kits(name: &str, options: &Map) -> Rr<Vec<String>> {
+    let Some(value) = options.get("kit") else { return Ok(Vec::new()) };
+    let invalid = || {
+        runtime(format!(
+            "part {name:?}: kit must be a kit name or an array of them, like \"Quinam\", got \
+             {value}"
+        ))
+    };
+    let names: Vec<Dynamic> = match value.read_lock::<Array>() {
+        Some(list) => list.iter().cloned().collect(),
+        None => vec![value.clone()],
+    };
+    let kits: Vec<String> = names
+        .into_iter()
+        .map(|kit| kit.into_string().ok().filter(|kit| !kit.is_empty()))
+        .collect::<Option<_>>()
+        .ok_or_else(invalid)?;
+    if kits.is_empty() {
+        return Err(invalid());
+    }
+    Ok(kits)
 }
 
 /// `options.depends` as part names (missing = none).
@@ -126,40 +184,139 @@ fn print_pose(name: &str, options: &Map) -> Rr<Option<PrintPose>> {
             })?;
     }
     if let Some(rotate) = map.get("rotate") {
-        let Some(list) = rotate.read_lock::<Array>() else {
-            return Err(error("rotate must be [axis, degrees] or a list of them"));
-        };
-        // One pair, or a list of pairs.
-        let pairs: Vec<Dynamic> = if list.first().is_some_and(Dynamic::is_array) {
-            list.to_vec()
-        } else {
-            vec![rotate.clone()]
-        };
-        for pair in pairs {
-            let Some(p) = pair.read_lock::<Array>().filter(|p| p.len() == 2) else {
-                return Err(error("rotate must be [axis, degrees] or a list of them"));
-            };
-            let deg = super::api::finite(&p[1], &format!("part {name:?}: print rotate degrees"))?;
-            pose.rotate.push((super::api::axis(&p[0])?, deg));
-        }
+        pose.rotate = turns(&format!("part {name:?}: pose"), rotate)?;
     }
     Ok(Some(pose))
 }
 
-/// `options.color`: `"#RRGGBB"` or a basic colour name, stored as
-/// `#RRGGBB` in upper case (AG-PJ-07).
+/// `rotate` of a pose: one `[axis, degrees]` or an array of them, applied
+/// in order. `what` starts the error message.
+pub(super) fn turns(what: &str, rotate: &Dynamic) -> Rr<Vec<([f64; 3], f64)>> {
+    let invalid = || runtime(format!("{what} rotate must be [axis, degrees] or a list of them"));
+    let list = rotate.read_lock::<Array>().ok_or_else(invalid)?;
+    // One pair, or a list of pairs.
+    let pairs: Vec<Dynamic> = if list.first().is_some_and(Dynamic::is_array) {
+        list.to_vec()
+    } else {
+        vec![rotate.clone()]
+    };
+    let mut turns = Vec::new();
+    for pair in pairs {
+        let p = pair.read_lock::<Array>().filter(|p| p.len() == 2).ok_or_else(invalid)?;
+        let deg = super::api::finite(&p[1], &format!("{what} rotate degrees"))?;
+        turns.push((super::api::axis(&p[0])?, deg));
+    }
+    Ok(turns)
+}
+
+/// The options `visible` and `hidden` (AG-PJ-09): which faces are seen.
+/// Each is `"all"`, one rule or an array of rules; a rule is
+/// `#{ facing, within, box }` with at least `facing` or `box`. `what`
+/// starts the error message.
+pub(super) fn faces(what: &str, options: &Map) -> Rr<Faces> {
+    let rules = |key: &str| -> Rr<Vec<FaceRule>> {
+        let Some(value) = options.get(key) else { return Ok(Vec::new()) };
+        let what = format!("{what}: {key}");
+        if let Some(list) = value.read_lock::<Array>() {
+            return list.iter().map(|rule| face_rule(&what, rule)).collect();
+        }
+        Ok(vec![face_rule(&what, value)?])
+    };
+    Ok(Faces { visible: rules("visible")?, hidden: rules("hidden")? })
+}
+
+fn face_rule(what: &str, value: &Dynamic) -> Rr<FaceRule> {
+    let form = "must be \"all\" or rules like #{ facing: \"+z\", within: 45, box: [[x, y, z], \
+                [x, y, z]] }";
+    if value.clone().into_string().is_ok_and(|text| text == "all") {
+        return Ok(FaceRule::all());
+    }
+    let Some(map) = value.read_lock::<Map>() else {
+        return Err(runtime(format!("{what} {form}, got {value}")));
+    };
+    if let Some(key) = map.keys().find(|k| !["facing", "within", "box"].contains(&k.as_str())) {
+        return Err(runtime(format!(
+            "{what} has the unknown key {key:?}; known: facing, within, box"
+        )));
+    }
+    let facing = map.get("facing").map(|v| direction(what, v)).transpose()?;
+    let within_deg = match map.get("within") {
+        Some(v) => super::api::finite(v, &format!("{what}: within"))?,
+        None => FaceRule::WITHIN_DEG,
+    };
+    if !(within_deg > 0.0 && within_deg <= 180.0) {
+        return Err(runtime(format!("{what}: within must be degrees from 0 to 180")));
+    }
+    if map.contains_key("within") && facing.is_none() {
+        return Err(runtime(format!("{what}: within needs facing")));
+    }
+    let bounds = match map.get("box") {
+        None => None,
+        Some(v) => {
+            let corners = v.read_lock::<Array>().filter(|a| a.len() == 2).ok_or_else(|| {
+                runtime(format!("{what}: box must be two corners [[x, y, z], [x, y, z]]"))
+            })?;
+            let (a, b) = (
+                super::api::point(&corners[0], &format!("{what}: box corner"))?,
+                super::api::point(&corners[1], &format!("{what}: box corner"))?,
+            );
+            Some([std::array::from_fn(|k| a[k].min(b[k])), std::array::from_fn(|k| a[k].max(b[k]))])
+        }
+    };
+    if facing.is_none() && bounds.is_none() {
+        return Err(runtime(format!("{what} {form}: a rule needs facing or box")));
+    }
+    Ok(FaceRule { facing, within_deg, bounds })
+}
+
+/// A direction: `"+x"`, `"-x"`, `"x"` and so on, or a vector `[x, y, z]`.
+fn direction(what: &str, value: &Dynamic) -> Rr<[f64; 3]> {
+    let Ok(name) = value.clone().into_string() else {
+        return super::api::axis(value);
+    };
+    let (sign, axis) = match name.strip_prefix('-') {
+        Some(axis) => (-1.0, axis),
+        None => (1.0, name.strip_prefix('+').unwrap_or(&name)),
+    };
+    let unit = match axis {
+        "x" => [1.0, 0.0, 0.0],
+        "y" => [0.0, 1.0, 0.0],
+        "z" => [0.0, 0.0, 1.0],
+        _ => {
+            return Err(runtime(format!(
+                "{what}: facing must be \"+x\", \"-x\", \"+y\", \"-y\", \"+z\", \"-z\" or \
+                 [x, y, z], got {name:?}"
+            )));
+        }
+    };
+    // + 0.0: no negative zero in a declaration.
+    Ok(unit.map(|c: f64| sign * c + 0.0))
+}
+
+/// `options.color`: `"#RRGGBB"`, `"#RRGGBBAA"` (a translucent material)
+/// or a colour name, stored in upper case as `#RRGGBB`, and as `#RRGGBBAA`
+/// when it is translucent (AG-PJ-07, AG-PJ-10).
 fn color(name: &str, options: &Map) -> Rr<Option<String>> {
     let Some(value) = options.get("color") else { return Ok(None) };
     let text = value.clone().into_string().unwrap_or_default();
-    if let Some([r, g, b]) = qoob3d_core::project::parse_color(&text) {
-        return Ok(Some(format!("#{r:02X}{g:02X}{b:02X}")));
+    match qoob3d_core::project::parse_color(&text) {
+        Some([_, _, _, 0]) => Err(runtime(format!(
+            "part {name:?}: color {value} has the opacity 00, nobody would see the part: the \
+             last two digits go from 01 (almost clear) to FF (opaque)"
+        ))),
+        Some([r, g, b, u8::MAX]) => Ok(Some(format!("#{r:02X}{g:02X}{b:02X}"))),
+        Some([r, g, b, a]) => Ok(Some(format!("#{r:02X}{g:02X}{b:02X}{a:02X}"))),
+        None => {
+            let names: Vec<&str> =
+                qoob3d_core::project::COLOR_NAMES.iter().map(|(name, _)| *name).collect();
+            Err(runtime(format!(
+                "part {name:?}: color must be \"#RRGGBB\" (like \"#C0392B\"), \"#RRGGBBAA\" \
+                 with an opacity for a translucent material (like \"#303A4280\") or one of {}, \
+                 got {value}",
+                names.join(", ")
+            )))
+        }
     }
-    let names: Vec<&str> =
-        qoob3d_core::project::COLOR_NAMES.iter().map(|(name, _)| *name).collect();
-    Err(runtime(format!(
-        "part {name:?}: color must be \"#RRGGBB\" (like \"#C0392B\") or one of {}, got {value}",
-        names.join(", ")
-    )))
 }
 
 /// `options.print_with`: the name of the part this one prints with as one
@@ -173,6 +330,68 @@ fn print_with(name: &str, options: &Map) -> Rr<Option<String>> {
             "part {name:?}: print_with must be the name of another part, got {value}"
         ))),
     }
+}
+
+/// The part option `mirror`: the counterpart of a part on the other side
+/// of a plane through the origin (AG-PJ-08).
+struct Mirror {
+    /// Name of the counterpart.
+    name: String,
+    normal: [f64; 3],
+}
+
+impl Mirror {
+    /// The counterpart of `original`: made from it alone, in its colour and
+    /// with its host, lying on the bed as its mirror image. The mirror
+    /// image of a turn by `a` about the axis `n` is the turn by `-a` about
+    /// the mirrored axis.
+    fn part(&self, original: &DeclaredPart) -> DeclaredPart {
+        let n = self.normal;
+        let across = |axis: [f64; 3]| -> [f64; 3] {
+            let along = axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2];
+            // + 0.0: no negative zero in a declaration.
+            std::array::from_fn(|k| axis[k] - 2.0 * along * n[k] + 0.0)
+        };
+        let print = original.print.as_ref().map(|pose| PrintPose {
+            rotate: pose.rotate.iter().map(|(axis, deg)| (across(*axis), -deg + 0.0)).collect(),
+            count: pose.count,
+        });
+        DeclaredPart {
+            name: self.name.clone(),
+            depends: vec![original.name.clone()],
+            print,
+            color: original.color.clone(),
+            print_with: original.print_with.clone(),
+            faces: original.faces.mirrored(n),
+            kits: original.kits.clone(),
+        }
+    }
+}
+
+/// `options.mirror`: a plane `"xy"`, `"xz"` or `"yz"`, or `#{ plane, name }`
+/// with the name of the counterpart (default `<name>_mirror`).
+fn mirror(name: &str, options: &Map) -> Rr<Option<Mirror>> {
+    let Some(value) = options.get("mirror") else { return Ok(None) };
+    let error = |what: &str| runtime(format!("part {name:?}: mirror {what}"));
+    let planes = "must be \"xy\", \"xz\" or \"yz\", or #{ plane: \"xz\", name: \"Other\" }";
+    let (plane, other) = if let Some(map) = value.read_lock::<Map>() {
+        if let Some(key) = map.keys().find(|k| !["plane", "name"].contains(&k.as_str())) {
+            return Err(error(&format!("has the unknown key {key:?}; known: plane, name")));
+        }
+        let plane = map.get("plane").and_then(|p| p.clone().into_string().ok());
+        let other = match map.get("name") {
+            None => None,
+            Some(other) => match other.clone().into_string() {
+                Ok(other) if !other.is_empty() && other != name => Some(other),
+                _ => return Err(error("name must be another name than the part's")),
+            },
+        };
+        (plane, other)
+    } else {
+        (value.clone().into_string().ok(), None)
+    };
+    let normal = plane.as_deref().and_then(plane_normal).ok_or_else(|| error(planes))?;
+    Ok(Some(Mirror { name: other.unwrap_or_else(|| format!("{name}_mirror")), normal }))
 }
 
 /// `deps` from the BREP files the caller passed.
@@ -203,7 +422,7 @@ fn built_before(name: &str, depends: &[String], output: &RunOutput) -> Rr<Map> {
 }
 
 /// A TOML value (as JSON) as a script value.
-fn dynamic(v: &serde_json::Value) -> Dynamic {
+pub(super) fn dynamic(v: &serde_json::Value) -> Dynamic {
     match v {
         serde_json::Value::Null => Dynamic::UNIT,
         serde_json::Value::Bool(b) => Dynamic::from_bool(*b),

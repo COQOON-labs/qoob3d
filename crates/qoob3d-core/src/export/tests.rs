@@ -71,7 +71,11 @@ fn two_plates(mesh: &TriMesh) -> Project<'_> {
                 centre: [40.0, 50.0],
             },
         ],
-        filaments: vec![[0xF4, 0xF4, 0xF4], [0x20, 0x20, 0x20], [0xC0, 0x39, 0x2B]],
+        filaments: vec![
+            [0xF4, 0xF4, 0xF4, 0xFF],
+            [0x20, 0x20, 0x20, 0xFF],
+            [0xC0, 0x39, 0x2B, 0xFF],
+        ],
         bed: [256.0, 256.0],
         height: 250.0,
         presets: Presets::by_id("bambu-lab-p1s").expect("the P1S"),
@@ -172,6 +176,31 @@ fn a_bambu_project_names_the_presets_of_its_printer_and_its_filament_colours() {
     assert!(settings.get("different_settings_to_system").is_none(), "{settings}");
     assert_eq!(settings["printable_area"], serde_json::json!(["0x0", "256x0", "256x256", "0x256"]));
     assert_eq!(settings.as_object().map(serde_json::Map::len), Some(13), "{settings}");
+}
+
+/// AG-SV-13: a colour with an opacity is a translucent filament: its colour
+/// has eight digits, as the slicer writes its own, and its preset is the
+/// translucent PLA of the printer.
+#[test]
+fn ag_sv_13_a_translucent_colour_names_a_translucent_filament() {
+    let mesh = tetra();
+    let mut project = two_plates(&mesh);
+    project.filaments[1] = [0x30, 0x3A, 0x42, 0x80];
+    let files = unzip_stored(&bambu_project(&project)).unwrap();
+    let settings: serde_json::Value =
+        serde_json::from_str(file(&files, "Metadata/project_settings.config")).expect("JSON");
+    assert_eq!(settings["filament_colour"], serde_json::json!(["#F4F4F4", "#303A4280", "#C0392B"]));
+    assert_eq!(
+        settings["filament_settings_id"],
+        serde_json::json!([
+            "Bambu PLA Basic @BBL P1S 0.4 nozzle",
+            "Bambu PLA Translucent @BBL X1C",
+            "Bambu PLA Basic @BBL P1S 0.4 nozzle"
+        ])
+    );
+    let p2s = Presets::by_id("bambu-lab-p2s").expect("the P2S");
+    assert_eq!(p2s.filament_for([0, 0, 0, 0x40]), "Bambu PLA Translucent @BBL P2S 0.4 nozzle");
+    assert_eq!(p2s.filament_for([0, 0, 0, 0xFF]), "Bambu PLA Basic @BBL P2S");
 }
 
 #[test]

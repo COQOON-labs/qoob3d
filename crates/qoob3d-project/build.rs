@@ -32,10 +32,12 @@ const KERNEL: (&str, [&str; 4]) =
 const FORK: (&str, [&str; 5]) =
     ("third_party/opencascade-sys", ["Cargo.toml", "build.rs", "include", "src", "OCCT"]);
 /// The files of `qoob3d-core` the kernel runs while it builds: its manifest,
-/// the zip reader of 3MF (`export.rs`), lettering, mesh import and welding.
-/// What it takes from `project` only declares parts (pose, colour) or enters
+/// the zip reader of 3MF (`export.rs`), lettering, mesh import, welding and
+/// the wall thickness of `thin_walls`, and for `print_report` the print
+/// surfaces with the pose and the visible faces of a part.
+/// What else it takes from `project` only declares parts (colour) or enters
 /// the key as values (`[mesh]` settings).
-const CORE: (&str, [&str; 8]) = (
+const CORE: (&str, [&str; 13]) = (
     "crates/qoob3d-core",
     [
         "Cargo.toml",
@@ -46,6 +48,11 @@ const CORE: (&str, [&str; 8]) = (
         "src/import/stl.rs",
         "src/import/three_mf.rs",
         "src/mesh.rs",
+        "src/mesh/hierarchy.rs",
+        "src/mesh/printing.rs",
+        "src/mesh/thickness.rs",
+        "src/project/faces.rs",
+        "src/project/pose.rs",
     ],
 );
 /// The path packages cargo builds the kernel with, and their folders.

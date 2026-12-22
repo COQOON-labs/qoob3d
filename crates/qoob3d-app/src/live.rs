@@ -179,7 +179,7 @@ pub struct LivePart {
     pub mesh: Option<ShapeMesh>,
     pub visible: bool,
     /// The part's own colour (AG-PJ-07, WA-LV-07).
-    pub color: Option<[u8; 3]>,
+    pub color: Option<[u8; 4]>,
 }
 
 /// What the app shows of a project: parts in status order (WA-LV-02/04/05).

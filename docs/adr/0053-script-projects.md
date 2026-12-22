@@ -40,6 +40,11 @@ mandatory `source` and `status`), `checks/*.rhai`, `tasks/*.md`; `out/` (exports
 `.qoob3d/` (cache and service data) are never saved. The names are spelled in one place,
 `qoob3d_core::project::layout`. A part file declares parts with
 `part(name, #{ depends: [...] }, |deps| shape)`; the dependencies form the build graph.
+The option `mirror` declares the counterpart of a part on the other side of a plane as a
+second part that depends on the first (AG-PJ-08): a ship has most deck fittings twice, and
+two copies of a closure drift apart. It is a declaration, not a function the script calls,
+so the counterpart is in the build graph before anything is built, has its own cache entry
+and is made from the BREP of the original by a transform, without running the closure again.
 
 ### Rhai with our CAD API
 
@@ -135,8 +140,15 @@ Rejected: OCCT's own text builder (needs FreeType in the OCCT build, ADR-0004).
 
 Service, worker, CLI clients, MCP server and app are subcommands of the one binary `qoob3d`
 in `qoob3d-app` (`serve`, `worker`, `build`, `status`, `export`, `values`, `check`, `task`,
-`bench`, `init`, `render-project`, `mcp`, `--project`). The project logic without OCCT lives
-in `qoob3d-core::project`, the script engine in `qoob3d-kernel::script`.
+`bench`, `init`, `render-project`, `mcp`, `bundle`, `--project`). The project logic without
+OCCT lives in `qoob3d-core::project`, the script engine in `qoob3d-kernel::script`.
+
+The macOS app is that binary too (WA-OP-05): `qoob3d bundle [DIR]` writes `QOOB3D.app`
+around a copy of itself (property list, icon file, executable; identifier
+`com.coqoon.qoob3d`), so the app of the Dock, the service it starts and the MCP server of
+the same install are one build. With `--link` the bundle's executable is a link to the
+build, for developers: a copy made before the last build would start an old service that
+newer clients then talk to.
 
 ## Consequences
 
@@ -161,6 +173,9 @@ in `qoob3d-core::project`, the script engine in `qoob3d-kernel::script`.
 - **OCCT in a thread of the service** – a segfault or memory blow-up would take down the
   service.
 - **One fuzzy value for every boolean** – right for the cuts, destroyed the union (see above).
+- **A packaging tool or a shell script for the app bundle** (`cargo-bundle`, `cargo-packager`)
+  – a build dependency for three small files; the binary that writes its own bundle is
+  tested like every other subcommand and needs nothing installed.
 - **Bookkeeping of cuts (common + cut = body)** – costs a second result and three volumes per
   cut and did not find the misclassified slab.
 

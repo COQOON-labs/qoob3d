@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::jobs::Work;
 use super::snapshot::{Hashing, Snapshot, State};
-use super::{Answer, Failure, Service, body, unknown_job};
+use super::{Answer, Service, body};
 use crate::worker::{self, ErrorKind, PartError, Probe, Request};
 
 #[derive(Deserialize)]
@@ -103,7 +103,11 @@ impl Service {
             let full = layout::run_dir(&self.dir, job);
             full.strip_prefix(&self.dir).map_or(full.clone(), std::path::Path::to_path_buf)
         });
-        let probe = Probe::Run { source: source.to_owned(), meshes: folder };
+        let probe = Probe::Run {
+            source: source.to_owned(),
+            meshes: folder,
+            declared: snapshot.declarations(),
+        };
         let request = Request {
             job: self.next_request(),
             dir: self.dir.clone(),
@@ -128,27 +132,8 @@ impl Service {
     pub(super) fn measure(&self, bytes: &[u8]) -> Answer {
         let request: MeasureBody = body(bytes)?;
         let parts: Vec<String> = std::iter::once(request.a).chain(request.b).collect();
-        let id = self.submit(Some(parts.clone()))?;
-        self.wait(id, None);
-        let deps = {
-            let st = self.lock();
-            let job = st.jobs.get(&id).ok_or_else(|| unknown_job(id))?;
-            if let Some(e) = &job.error {
-                return Err(Failure::from(e.clone()));
-            }
-            let failures = job.failures();
-            if !failures.is_empty() {
-                let message = format!("not measured, parts failed: {}", failures.join("; "));
-                return Err(Failure::new(400, ErrorKind::Script, message));
-            }
-            parts
-                .iter()
-                .map(|p| {
-                    let key = job.key(p).unwrap_or_default();
-                    (p.clone(), layout::cache_dir(&self.dir, p).join(key).with_extension("brep"))
-                })
-                .collect()
-        };
+        let built = self.breps(Some(parts.clone()), "measured")?;
+        let deps = built.into_iter().map(|part| (part.name, part.brep)).collect();
         let limits =
             self.snapshot(None).map_err(|m| PartError::new(ErrorKind::Load, m))?.config.limits;
         let probe = Probe::Measure { parts };

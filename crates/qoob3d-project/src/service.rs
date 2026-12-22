@@ -8,6 +8,7 @@
 //! `Host` and no `Origin` (AG-HD-03, ADR-0055). A service never outlives its
 //! executable (WS-PRE-07): once another file took its place, the service
 //! stops as soon as nothing runs, and the next client starts the new program.
+//! Nor its folder (WS-PRE-08): renamed or moved, it has no project any more.
 
 mod bench;
 mod checks;
@@ -15,10 +16,11 @@ mod discovery;
 mod hashes;
 mod http;
 mod jobs;
+mod overlaps;
 mod pool;
 mod probe;
 mod save;
-mod slicer;
+pub(crate) mod slicer;
 mod slots;
 pub(crate) mod snapshot;
 mod summary;
@@ -28,6 +30,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::Read as _;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -64,6 +67,8 @@ const IDLE_TICK: Duration = Duration::from_secs(1);
 
 pub(crate) struct Service {
     dir: PathBuf,
+    /// `service.lock` as this service holds it (WS-PRE-08).
+    lock_id: FileId,
     port: u16,
     /// Random per start; required in `X-Qoob3d-Token` (AG-HD-03).
     token: String,
@@ -90,6 +95,13 @@ pub(crate) struct Service {
     /// Slots this service holds, and requests that wait for one.
     slots_held: AtomicUsize,
     slots_waiting: AtomicUsize,
+}
+
+/// Device and inode: the same file under any path.
+type FileId = (u64, u64);
+
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    (meta.dev(), meta.ino())
 }
 
 /// The reason of a job that waits for the machine-wide budget (WS-PRE-06).
@@ -172,6 +184,7 @@ pub fn serve(dir: &Path) -> anyhow::Result<()> {
         }
         Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking service.lock"),
     }
+    let lock_id = file_id(&lock.metadata().context("reading service.lock")?);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("binding a port")?;
     let port = listener.local_addr()?.port();
     // Read once at the start (AG-PF-06); a broken file is reported by `/status`.
@@ -182,6 +195,7 @@ pub fn serve(dir: &Path) -> anyhow::Result<()> {
     let service = Arc::new(Service {
         pool: Arc::new(Pool::start(exe, workers.count, workers.recycle_mb)),
         dir,
+        lock_id,
         port,
         token: random_token(),
         task_writes: Mutex::new(()),
@@ -230,7 +244,9 @@ pub fn serve(dir: &Path) -> anyhow::Result<()> {
     summary.join().ok();
     service.wait_idle(STOP_WAIT);
     service.write_summary(None);
-    std::fs::remove_file(&service_json).ok();
+    if !service.moved() {
+        std::fs::remove_file(&service_json).ok();
+    }
     drop(lock);
     tracing::info!("project service stopped");
     Ok(())
@@ -281,7 +297,11 @@ struct BuildBody {
 
 #[derive(Deserialize)]
 struct ExportBody {
+    #[serde(default)]
     parts: Vec<String>,
+    /// Adds the parts of this kit (part option `kit`, AG-KT-01).
+    #[serde(default)]
+    from_kit: Option<String>,
     format: String,
     /// One file `out/<kit>.<format>` with all parts, each `count` times in
     /// its print pose, arranged on the bed (AG-SV-09).
@@ -326,6 +346,19 @@ impl Service {
         same && local && !request.origin
     }
 
+    /// The folder of this service is not at its path any more (WS-PRE-08):
+    /// renamed, moved or deleted, and perhaps another one took the name.
+    /// The lock it holds tells it; a folder that only cannot be read for a
+    /// moment counts as there.
+    fn moved(&self) -> bool {
+        match std::fs::metadata(layout::data_dir(&self.dir).join(layout::SERVICE_LOCK)) {
+            Ok(meta) => file_id(&meta) != self.lock_id,
+            Err(e) => {
+                matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            }
+        }
+    }
+
     /// Stops the service from any thread: the accept loop is woken by a
     /// connection of its own and sees the flag.
     fn stop(&self) {
@@ -334,28 +367,40 @@ impl Service {
         TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).ok();
     }
 
+    /// Stops the service on its own account, with the reason in the log.
+    fn stop_as(&self, reason: &str) {
+        tracing::info!(dir = %self.dir.display(), reason, "the project service stops");
+        self.stop();
+    }
+
     /// Stops the service after `idle` without requests and without jobs
-    /// (WS-PRE-05); a job that ends starts the idle time anew. And stops
+    /// (WS-PRE-05); a job that ends and a request that is answered (it may
+    /// wait long for a worker slot) start the idle time anew. And stops
     /// it once its executable was replaced and neither a job nor a request
     /// runs (WS-PRE-07): its workers would be another build than itself, so
-    /// the next client starts the new program instead.
+    /// the next client starts the new program instead. At once, jobs or
+    /// not, when its folder was moved (WS-PRE-08).
     fn watch_idle(&self, idle: Duration) {
         let mut quiet_since = Instant::now();
         while !self.stopping.load(Ordering::SeqCst) {
             std::thread::sleep(IDLE_TICK.min(idle));
-            if self.lock().jobs.values().any(|j| !j.state.finished()) {
+            if self.moved() {
+                self.stop_as("the project folder was moved");
+                continue;
+            }
+            if self.answering.load(Ordering::SeqCst) > 0
+                || self.lock().jobs.values().any(|j| !j.state.finished())
+            {
                 quiet_since = Instant::now();
                 continue;
             }
-            if self.pool.replaced() && self.answering.load(Ordering::SeqCst) == 0 {
-                tracing::info!("the qoob3d executable was replaced, stopping for the new one");
-                self.stop();
+            if self.pool.replaced() {
+                self.stop_as("the qoob3d executable was replaced");
                 continue;
             }
             let last = *self.last_request.lock().unwrap_or_else(PoisonError::into_inner);
             if last.max(quiet_since).elapsed() >= idle {
-                tracing::info!(idle_s = idle.as_secs_f64(), "project service idle, stopping");
-                self.stop();
+                self.stop_as("nothing to do for the idle time");
             }
         }
     }
@@ -432,13 +477,27 @@ impl Service {
 
     fn connection(&self, mut stream: TcpStream) {
         stream.set_read_timeout(Some(CLIENT_TIMEOUT)).ok();
+        // A client that hangs in the middle of an answer is given up: until
+        // then the request counts as answering, and the service as busy.
+        stream.set_write_timeout(Some(CLIENT_TIMEOUT)).ok();
         let start = Instant::now();
         let mut answering = None;
         let reply = match http::read_request(&stream) {
             Ok(request) if self.allowed(&request) => {
                 self.touch();
                 answering = Some(Answering::begin(&self.answering));
-                let reply = self.route(&request, start);
+                let reply = if self.moved() {
+                    self.stopping.store(true, Ordering::SeqCst);
+                    self.changed.notify_all();
+                    let message = format!(
+                        "the project folder {} was renamed or moved, its service stops; a \
+                         client at the new place starts a new one",
+                        self.dir.display()
+                    );
+                    envelope(Err(Failure::not_found(message)), start)
+                } else {
+                    self.route(&request, start)
+                };
                 self.touch();
                 reply
             }
@@ -480,6 +539,7 @@ impl Service {
             ("POST", ["check"]) => self.check(&request.body),
             ("POST", ["run"]) => self.run(&request.body),
             ("POST", ["measure"]) => self.measure(&request.body),
+            ("POST", ["overlaps"]) => self.overlaps(&request.body),
             ("POST", ["save"]) => self.save(&request.body),
             ("GET", ["tasks"]) => self.tasks(),
             ("GET", ["task", id]) => self.task(id),
@@ -634,7 +694,17 @@ impl Service {
     /// `out/<part>.<format>`; STL and 3MF from the cached mesh (`[mesh]`
     /// settings, AG-PF-05), STEP from the BREP in a worker.
     fn export(&self, bytes: &[u8]) -> Answer {
-        let request: ExportBody = body(bytes)?;
+        let mut request: ExportBody = body(bytes)?;
+        if let Some(kit) = &request.from_kit {
+            let snapshot = self
+                .snapshot(None)
+                .map_err(|m| Failure::from(PartError::new(ErrorKind::Load, m)))?;
+            for part in snapshot.kit(kit).map_err(Failure::bad_request)? {
+                if !request.parts.contains(&part) {
+                    request.parts.push(part);
+                }
+            }
+        }
         let format = request.format.as_str();
         if !matches!(format, "stl" | "3mf" | "step") {
             return Err(Failure::bad_request(format!(
@@ -876,6 +946,27 @@ fn export_mesh(
     Ok(detail)
 }
 
+/// `mesh` as it lies on a square bed of `bed` mm: as posed if it has
+/// room, else turned about Z until it has (AG-SV-11), with the turn in
+/// degrees. What fits at no turn stays as it is.
+fn laid_on(mesh: &qoob3d_core::TriMesh, bed: f32) -> (qoob3d_core::TriMesh, Option<f64>) {
+    let fits =
+        mesh.bounds().is_none_or(|b| b.max[0] - b.min[0] <= bed && b.max[1] - b.min[1] <= bed);
+    let turn = if fits {
+        None
+    } else {
+        qoob3d_core::project::turn_to_fit(&[mesh], [bed; 2], 0.0, [0.0; 2])
+    };
+    match turn {
+        Some(deg) => {
+            let pose =
+                qoob3d_core::project::PrintPose { rotate: vec![([0.0, 0.0, 1.0], deg)], count: 1 };
+            (pose.apply(mesh), turn)
+        }
+        None => (mesh.clone(), None),
+    }
+}
+
 /// One file of all `objects` (name, posed mesh, count), each copy its own
 /// object, arranged on a bed `bed` mm wide (AG-SV-09).
 fn export_kit(
@@ -884,41 +975,49 @@ fn export_kit(
     format: &str,
     bed: f32,
 ) -> Result<Value, String> {
-    let copies: Vec<(String, &qoob3d_core::TriMesh)> = objects
+    let laid: Vec<(qoob3d_core::TriMesh, Option<f64>)> =
+        objects.iter().map(|(_, mesh, _)| laid_on(mesh, bed)).collect();
+    let copies: Vec<(String, &qoob3d_core::TriMesh, Option<f64>)> = objects
         .iter()
-        .flat_map(|(name, mesh, count)| {
+        .zip(&laid)
+        .flat_map(|((name, _, count), (mesh, turned))| {
             (1..=*count).map(move |i| {
                 let label = if *count > 1 { format!("{name} {i}") } else { name.clone() };
-                (label, mesh)
+                (label, mesh, *turned)
             })
         })
         .collect();
     let sizes: Vec<[f32; 2]> = copies
         .iter()
-        .map(|(_, m)| m.bounds().map_or([0.0; 2], |b| [b.max[0] - b.min[0], b.max[1] - b.min[1]]))
+        .map(|(_, m, _)| {
+            m.bounds().map_or([0.0; 2], |b| [b.max[0] - b.min[0], b.max[1] - b.min[1]])
+        })
         .collect();
     let centres = qoob3d_core::project::arrange(&sizes, bed);
-    let placed: Vec<(String, qoob3d_core::TriMesh)> = copies
+    let placed: Vec<(String, qoob3d_core::TriMesh, Option<f64>)> = copies
         .iter()
         .zip(&centres)
-        .map(|((name, mesh), c)| {
+        .map(|((name, mesh, turned), c)| {
             let mut m = (*mesh).clone();
             for p in &mut m.positions {
                 p[0] += c[0];
                 p[1] += c[1];
             }
-            (name.clone(), m)
+            (name.clone(), m, *turned)
         })
         .collect();
     let exported: Vec<ExportObject<'_>> =
-        placed.iter().map(|(name, mesh)| ExportObject { name: name.clone(), mesh }).collect();
+        placed.iter().map(|(name, mesh, _)| ExportObject { name: name.clone(), mesh }).collect();
     let data = if format == "3mf" { export::three_mf(&exported) } else { export::stl(&exported) };
     write_atomic(out, &data).map_err(|e| format!("{}: {e}", out.display()))?;
     let details: Vec<Value> = placed
         .iter()
-        .map(|(name, mesh)| {
+        .map(|(name, mesh, turned)| {
             let mut d = mesh_detail(mesh);
             d["object"] = json!(name);
+            if let Some(deg) = turned {
+                d["turned_deg"] = json!(deg);
+            }
             d
         })
         .collect();

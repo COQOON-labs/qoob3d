@@ -31,6 +31,9 @@ mod palette {
     /// Warning amber (#F5A623) for non-printable / single-nozzle zones.
     pub(super) const RESTRICTED: [f32; 4] = [0.91, 0.38, 0.02, 1.0];
     pub(super) const BUILD_VOLUME: [f32; 4] = [0.30, 0.33, 0.37, 0.55];
+    /// The material a section cuts through (#E8833A): warm against the
+    /// cool body colour, unlit, so the cut reads as one flat face.
+    pub(super) const CUT: [f32; 4] = [0.807, 0.227, 0.042, 1.0];
 }
 
 /// Capacity of the bed polygon uniform; must match `bed.points` in the
@@ -52,11 +55,34 @@ pub struct SceneOptions<'a> {
     pub show_build_volume: bool,
     /// UI scale: line widths are specified in points.
     pub pixels_per_point: f32,
+    /// A section (AG-MC-18): the plane `n · p = d` as `[nx, ny, nz, d]`.
+    /// Bodies and their edges are cut away where `n · p > d`; the inside of
+    /// a closed body shows in the flat cut colour, which fills the cut.
+    pub section: Option<[f32; 4]>,
+    /// Without a backdrop nothing but the bodies and their edges is drawn:
+    /// no background, grid, plate or axes, and what they do not cover stays
+    /// transparent (alpha 0; colours are then premultiplied with alpha).
+    pub backdrop: bool,
+    /// Edges only (AG-MC-22): the bodies hide what is behind them but are
+    /// not painted, and their edges are drawn in this linear colour.
+    pub edges_only: Option<[f32; 3]>,
+    /// The principal point of a photo's lens away from the middle of the
+    /// picture, in normalised device coordinates (x right, y up; AG-MC-24).
+    pub lens_shift: [f32; 2],
 }
 
 impl<'a> SceneOptions<'a> {
     pub fn new(bed: Option<&'a BedGeometry>) -> Self {
-        Self { show_grid: true, bed, show_build_volume: false, pixels_per_point: 1.0 }
+        Self {
+            show_grid: true,
+            bed,
+            show_build_volume: false,
+            pixels_per_point: 1.0,
+            section: None,
+            backdrop: true,
+            edges_only: None,
+            lens_shift: [0.0; 2],
+        }
     }
 }
 
@@ -115,6 +141,9 @@ struct Globals {
     axis_x: [f32; 4],
     axis_y: [f32; 4],
     restricted: [f32; 4],
+    section: [f32; 4],
+    cut_color: [f32; 4],
+    overlay: [f32; 4],
 }
 
 #[repr(C)]
@@ -122,7 +151,8 @@ struct Globals {
 struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
-    /// Linear colour of the part; alpha 0 means the theme's body colour.
+    /// Linear colour of the part and its opacity; alpha 0 means the
+    /// theme's body colour, opaque.
     color: [f32; 4],
 }
 
@@ -144,8 +174,11 @@ struct LineInstance {
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
+    /// The opaque triangles, then the translucent ones.
     indices: wgpu::Buffer,
     index_count: u32,
+    /// Where the translucent triangles start.
+    solid_count: u32,
 }
 
 struct GpuLines {
@@ -169,6 +202,12 @@ pub struct ViewportRenderer {
     bind_group: wgpu::BindGroup,
     background_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
+    /// The bodies of a section: cut open, the cut face in the plane.
+    cut_pipeline: wgpu::RenderPipeline,
+    /// Translucent bodies (AG-RD-02): their depth, then the colour of the
+    /// nearest of their faces.
+    glass_depth_pipeline: wgpu::RenderPipeline,
+    glass_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     mesh: Option<GpuMesh>,
@@ -284,19 +323,32 @@ impl ViewportRenderer {
             Always,
             None,
         );
-        let mesh_pipeline = pipeline(
-            "qoob3d mesh",
+        let vertices = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4],
+        })];
+        // Greater: reverse-Z. Bodies are opaque (alpha 1, where blending
+        // changes nothing) except in an edges-only picture: there they write
+        // depth with alpha 0 and leave what is behind them as it is.
+        let mesh_pipeline =
+            pipeline("qoob3d mesh", "vs_mesh", "fs_mesh", &vertices, true, Greater, alpha);
+        let cut_pipeline =
+            pipeline("qoob3d section", "vs_mesh", "fs_mesh_cut", &vertices, true, Greater, alpha);
+        // Translucent bodies write their depth without painting (alpha 0);
+        // then only the face that left its depth there is blended over
+        // the picture, so the order of the triangles does not matter.
+        let glass_depth_pipeline = pipeline(
+            "qoob3d glass depth",
             "vs_mesh",
-            "fs_mesh",
-            &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4],
-            })],
+            "fs_glass_depth",
+            &vertices,
             true,
-            Greater, // reverse-Z
-            None,
+            Greater,
+            alpha,
         );
+        let glass_pipeline =
+            pipeline("qoob3d glass", "vs_mesh", "fs_glass", &vertices, false, GreaterEqual, alpha);
         let line_pipeline = pipeline(
             "qoob3d lines",
             "vs_line",
@@ -331,6 +383,9 @@ impl ViewportRenderer {
             bind_group,
             background_pipeline,
             mesh_pipeline,
+            cut_pipeline,
+            glass_depth_pipeline,
+            glass_pipeline,
             line_pipeline,
             grid_pipeline,
             mesh: None,
@@ -354,12 +409,23 @@ impl ViewportRenderer {
                 .map(|(&position, &normal)| Vertex { position, normal, color: [0.0; 4] })
                 .collect();
             for tint in &scene.tints {
-                let [r, g, b] = tint.color.map(linear);
+                let [r, g, b, opacity] = tint.color;
+                // Alpha 0 is the theme's colour: what is tinted has at least 1.
+                let color = [linear(r), linear(g), linear(b), f32::from(opacity.max(1)) / 255.0];
                 let run = tint.vertices.start as usize..tint.vertices.end as usize;
                 for vertex in vertices.get_mut(run).into_iter().flatten() {
-                    vertex.color = [r, g, b, 1.0];
+                    vertex.color = color;
                 }
             }
+            // A triangle is of one part: its first corner tells its opacity.
+            let translucent = |corner: u32| {
+                vertices.get(corner as usize).is_some_and(|v| v.color[3] > 0.0 && v.color[3] < 1.0)
+            };
+            let (triangles, _) = faces.indices.as_chunks::<3>();
+            let (glass, mut indices): (Vec<[u32; 3]>, Vec<[u32; 3]>) =
+                triangles.iter().copied().partition(|triangle| translucent(triangle[0]));
+            let solid_count = indices.len() as u32 * 3;
+            indices.extend(glass);
             GpuMesh {
                 vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("qoob3d mesh vertices"),
@@ -368,10 +434,11 @@ impl ViewportRenderer {
                 }),
                 indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("qoob3d mesh indices"),
-                    contents: bytemuck::cast_slice(&faces.indices),
+                    contents: bytemuck::cast_slice(&indices),
                     usage: wgpu::BufferUsages::INDEX,
                 }),
-                index_count: faces.indices.len() as u32,
+                index_count: indices.len() as u32 * 3,
+                solid_count,
             }
         });
 
@@ -409,41 +476,9 @@ impl ViewportRenderer {
             self.targets = Some(create_targets(device, size));
         }
 
-        let aspect = size[0] as f32 / size[1] as f32;
-        let view_proj = camera.view_projection(aspect);
         self.update_bed(device, queue, options);
         let plate_size = options.bed.map_or([0.0, 0.0], |b| bed_size(&b.printable));
-        let v4 = |v: Vec3, w: f32| v.extend(w).to_array();
-        let show_plate = options.bed.is_some();
-        let globals = Globals {
-            view_proj: view_proj.to_cols_array_2d(),
-            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
-            eye: v4(
-                camera.eye(),
-                if camera.projection == Projection::Perspective { 1.0 } else { 0.0 },
-            ),
-            cam_right: v4(camera.right(), 0.0),
-            cam_up: v4(camera.up(), 0.0),
-            cam_forward: v4(camera.forward(), 0.0),
-            orbit_target: v4(camera.target, camera.distance),
-            bg_top: palette::BG_TOP,
-            bg_bottom: palette::BG_BOTTOM,
-            body_color: palette::BODY,
-            grid: [
-                plate_size[0],
-                plate_size[1],
-                f32::from(u8::from(options.show_grid)),
-                f32::from(u8::from(show_plate)),
-            ],
-            viewport: [size[0] as f32, size[1] as f32, options.pixels_per_point.max(0.5), 0.0],
-            grid_minor: palette::GRID_MINOR,
-            grid_major: palette::GRID_MAJOR,
-            plate_fill: palette::PLATE_FILL,
-            plate_border: palette::PLATE_BORDER,
-            axis_x: palette::AXIS_X,
-            axis_y: palette::AXIS_Y,
-            restricted: palette::RESTRICTED,
-        };
+        let globals = globals(size, camera, options, plate_size);
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
         let z_len =
@@ -468,7 +503,11 @@ impl ViewportRenderer {
                     depth_slice: None,
                     resolve_target: Some(&targets.resolved),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(if options.backdrop {
+                            wgpu::Color::BLACK
+                        } else {
+                            wgpu::Color::TRANSPARENT
+                        }),
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
@@ -486,26 +525,46 @@ impl ViewportRenderer {
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
 
-            pass.set_pipeline(&self.background_pipeline);
-            pass.draw(0..3, 0..1);
+            if options.backdrop {
+                pass.set_pipeline(&self.background_pipeline);
+                pass.draw(0..3, 0..1);
+            }
 
             if let Some(mesh) = &self.mesh {
-                pass.set_pipeline(&self.mesh_pipeline);
+                let cut = options.section.is_some();
+                pass.set_pipeline(if cut { &self.cut_pipeline } else { &self.mesh_pipeline });
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                // In an edges-only picture every body hides what is behind it.
+                let shown =
+                    if options.edges_only.is_some() { mesh.index_count } else { mesh.solid_count };
+                pass.draw_indexed(0..shown, 0, 0..1);
             }
 
             pass.set_pipeline(&self.line_pipeline);
-            let axis = options.show_grid.then_some(&self.axis_z);
+            let axis = (options.show_grid && options.backdrop).then_some(&self.axis_z);
             for lines in self.edges.iter().chain(axis).chain(self.build_volume.as_ref()) {
                 pass.set_vertex_buffer(0, lines.instances.slice(..));
                 pass.draw(0..6, 0..lines.count);
             }
 
-            if options.show_grid || options.bed.is_some() {
+            if options.backdrop && (options.show_grid || options.bed.is_some()) {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.draw(0..3, 0..1);
+            }
+
+            // Last what one looks through: over bodies, edges, bed and grid.
+            let glass = self
+                .mesh
+                .as_ref()
+                .filter(|mesh| mesh.solid_count < mesh.index_count && options.edges_only.is_none());
+            if let Some(mesh) = glass {
+                for pipeline in [&self.glass_depth_pipeline, &self.glass_pipeline] {
+                    pass.set_pipeline(pipeline);
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(mesh.solid_count..mesh.index_count, 0, 0..1);
+                }
             }
         }
         queue.submit([encoder.finish()]);
@@ -541,6 +600,58 @@ impl ViewportRenderer {
             count: segments.len() as u32,
         });
         self.bed_state = wanted;
+    }
+}
+
+/// The uniforms of one frame: camera, colours, plate and section.
+fn globals(
+    size: [u32; 2],
+    camera: &Camera,
+    options: &SceneOptions<'_>,
+    plate_size: [f32; 2],
+) -> Globals {
+    let aspect = size[0] as f32 / size[1] as f32;
+    // The lens shift moves the picture in its plane: x and y by a share of w.
+    let [shift_x, shift_y] = options.lens_shift;
+    let shift = glam::Mat4::from_cols(
+        glam::Vec4::X,
+        glam::Vec4::Y,
+        glam::Vec4::Z,
+        glam::Vec4::new(shift_x, shift_y, 0.0, 1.0),
+    );
+    let view_proj = shift * camera.view_projection(aspect);
+    let v4 = |v: Vec3, w: f32| v.extend(w).to_array();
+    let show_plate = options.bed.is_some();
+    Globals {
+        view_proj: view_proj.to_cols_array_2d(),
+        inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+        eye: v4(camera.eye(), if camera.projection == Projection::Perspective { 1.0 } else { 0.0 }),
+        cam_right: v4(camera.right(), 0.0),
+        cam_up: v4(camera.up(), 0.0),
+        cam_forward: v4(camera.forward(), 0.0),
+        orbit_target: v4(camera.target, camera.distance),
+        bg_top: palette::BG_TOP,
+        bg_bottom: palette::BG_BOTTOM,
+        body_color: palette::BODY,
+        grid: [
+            plate_size[0],
+            plate_size[1],
+            f32::from(u8::from(options.show_grid)),
+            f32::from(u8::from(show_plate)),
+        ],
+        viewport: [size[0] as f32, size[1] as f32, options.pixels_per_point.max(0.5), 0.0],
+        grid_minor: palette::GRID_MINOR,
+        grid_major: palette::GRID_MAJOR,
+        plate_fill: palette::PLATE_FILL,
+        plate_border: palette::PLATE_BORDER,
+        axis_x: palette::AXIS_X,
+        axis_y: palette::AXIS_Y,
+        restricted: palette::RESTRICTED,
+        section: options.section.unwrap_or([0.0; 4]),
+        // Alpha 0 switches the section off.
+        cut_color: if options.section.is_some() { palette::CUT } else { [0.0; 4] },
+        // Alpha 0 paints the bodies as usual.
+        overlay: options.edges_only.map_or([0.0; 4], |[r, g, b]| [r, g, b, 1.0]),
     }
 }
 

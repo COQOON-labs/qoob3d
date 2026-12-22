@@ -68,6 +68,19 @@ impl PrinterProfile {
         [hi[0] - lo[0], hi[1] - lo[1]]
     }
 
+    /// Width and depth of the exclusion zone if it is a corner: a zone at
+    /// the front left corner that spans neither side of the bed. `[0, 0]`
+    /// without one, and for zones elsewhere (a frame, a strip at the back,
+    /// a box at the right), which the placement of parts does not know.
+    pub fn corner_zone(&self) -> [f32; 2] {
+        let (lo, size) = (self.bounds().0, self.size());
+        let at = |k: usize| self.exclude_area.iter().map(move |p| p[k] - lo[k]);
+        let far = [0, 1].map(|k| at(k).fold(0.0, f32::max));
+        let near = [0, 1].map(|k| at(k).fold(f32::MAX, f32::min));
+        let corner = (0..2).all(|k| near[k] <= 0.0 && far[k] < size[k]);
+        if corner { far } else { [0.0; 2] }
+    }
+
     pub fn has_exclude_area(&self) -> bool {
         !self.exclude_area.is_empty()
     }

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use qoob3d_core::project::layout;
-use qoob3d_core::project::{self, KeyInputs, Mesh, PrintPose, Values, file_digest};
+use qoob3d_core::project::{self, Faces, KeyInputs, Mesh, PrintPose, Values, file_digest};
 use qoob3d_core::qmesh;
 use qoob3d_kernel::script::{self, PartMode, RunOptions, ScriptError};
 use serde::{Deserialize, Serialize};
@@ -192,12 +192,33 @@ pub(crate) struct PartDeclaration {
     /// How it lies on the bed for printing (AG-PJ-06).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) print: Option<PrintPose>,
-    /// `#RRGGBB` (AG-PJ-07).
+    /// `#RRGGBB`, or `#RRGGBBAA` with an opacity (AG-PJ-07, AG-PJ-10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) color: Option<String>,
     /// The part it prints with as one object (AG-PJ-07).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) print_with: Option<String>,
+    /// Which of its faces are seen (AG-PJ-09).
+    #[serde(default)]
+    pub(crate) faces: Faces,
+    /// The kits it is a piece of (AG-KT-01).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) kits: Vec<String>,
+}
+
+impl PartDeclaration {
+    /// The declaration as the script kernel has it.
+    pub(crate) fn declared(&self) -> script::DeclaredPart {
+        script::DeclaredPart {
+            name: self.name.clone(),
+            depends: self.depends.clone(),
+            print: self.print.clone(),
+            color: self.color.clone(),
+            print_with: self.print_with.clone(),
+            faces: self.faces.clone(),
+            kits: self.kits.clone(),
+        }
+    }
 }
 
 /// What `text` (the part or check file `file`) declares, in
@@ -228,6 +249,8 @@ pub(crate) fn declaration(dir: &Path, file: &Path, text: &str) -> Result<Declara
                 print: p.print,
                 color: p.color,
                 print_with: p.print_with,
+                faces: p.faces,
+                kits: p.kits,
             })
             .collect(),
         checks: output.checks.into_iter().map(|c| c.name).collect(),

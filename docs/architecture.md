@@ -80,15 +80,30 @@ flowchart LR
    agent binds with `task_update`; load errors are reported as such; task writes are
    serialised). `checks/*.rhai` declare checks (`check`, `expect…`); `/check` builds stale
    parts and runs each check as one worker request; a result is stale once a part it read was
-   rebuilt or its file changed. `/run` and `/measure` are worker requests that write nothing;
+   rebuilt or its file changed. `/run`, `/measure` and `/overlaps` (every pair of parts that
+   shares volume, one worker request per pair whose boxes overlap) write nothing;
    `/save` commits with the `git` executable only when parts and checks are green, only
    project paths, and only when the project folder is the top level of its repository.
    `qoob3d mcp [DIR]` is a JSON-RPC 2.0 server on stdio (hand-written, synchronous): its tools
    forward to the service over HTTP as role `agent`, file tools are confined to the project
    folders, `render` runs `qoob3d render-project` in a child process and returns the PNG
-   (several views as one labelled contact sheet); the script API reference, guide and
+   (several views as one labelled contact sheet, or the picture of a photo's camera; a
+   section cuts the bodies open, thin walls are marked); `photo_info` reads the lens of a
+   photo in the project from its EXIF data and `camera_solve` finds a photo's camera from
+   points known in photo and model, both pure code in `qoob3d-core` (ADR-0058), so `render`
+   can show the model as the photo shows the original: without the scene's backdrop, as
+   edges only, or over the photo itself, which the `render-project` process decodes;
+   `camera_edges` answers the model's visible edges as lines in the pixels of that camera,
+   computed in the MCP process from the part meshes (`qoob3d_project::scene`); `print_report`
+   tells from the same meshes how every part prints in the pose it declares (bed contact,
+   terraces, overhangs, and those of the faces a part declares as seen), and `render` colours
+   the model by it (`qoob3d_project::printing` on `qoob3d_core::mesh::printing`, ADR-0002);
+   the script API reference, guide and
    examples are embedded in the binary, and `qoob3d init` writes the files the reference
-   examples read to `lib/examples/`.
+   examples read to `lib/examples/`. `qoob3d mcp --root <ROOT>` serves every project directly
+   under a folder for clients without a shell: each project tool names its project
+   (`in_project`), `project_list` and `project_create` list and create projects, and the
+   server keeps no current project.
 5. **App** (`qoob3d-app`): opens a project (`--project`, folder dialog, Cmd/Ctrl+O), starts
    the service if needed, and a `Poller` thread polls `/status` and loads changed meshes
    (`docs/requirements/project-app.md`). Without a project it shows an empty state. Panels
@@ -144,10 +159,16 @@ flowchart TD
 | Service client (project folder, token, HTTP) | `crates/qoob3d-project/src/client.rs` |
 | CLI clients `build`, `status`, `export`, `values`, `check`, `task` | `crates/qoob3d-app/src/service_cli.rs` |
 | MCP server (tools, confined files, render, embedded reference and guide) | `crates/qoob3d-project/src/mcp.rs`, `src/mcp/` |
+| Camera of a photo (EXIF reader, camera from point pairs, pose and lens of photogrammetry, visible edges) | `crates/qoob3d-core/src/photo.rs`, `src/photo/`, `crates/qoob3d-project/src/mcp/{photo,camera,edges}.rs` |
+| Wall thickness and rays through a mesh | `crates/qoob3d-core/src/mesh/{thickness,hierarchy}.rs` |
+| Print report (finish of the surface in a print pose, visible faces of a part) | `crates/qoob3d-core/src/mesh/printing.rs`, `crates/qoob3d-core/src/project/faces.rs`, `crates/qoob3d-kernel/src/script/printing.rs`, `crates/qoob3d-project/src/printing.rs`, `src/mcp/printing.rs` |
+| The separate bodies of a part | `crates/qoob3d-core/src/mesh/bodies.rs`, `crates/qoob3d-project/src/mcp/bodies.rs` |
+| Parts that share volume | `crates/qoob3d-project/src/service/overlaps.rs` |
 | `qoob3d init` | `crates/qoob3d-project/src/init.rs` |
-| `qoob3d render-project`, contact sheet | `crates/qoob3d-app/src/project_render.rs`, `src/project_render/sheet.rs` |
+| `qoob3d render-project`, contact sheet, photo underlay | `crates/qoob3d-app/src/project_render.rs`, `src/project_render/{sheet,underlay}.rs`; meshes from `crates/qoob3d-project/src/scene.rs` |
 | Script project shown live (poller, view model) | `crates/qoob3d-app/src/live.rs` |
 | App, panels (toolbar, browser, empty state) | `crates/qoob3d-app/src/{app,panels}.rs` |
+| macOS app bundle (`qoob3d bundle`), app icon | `crates/qoob3d-app/src/bundle.rs`, `crates/qoob3d-app/assets/` |
 | Viewport widget, overlays, navigation bar | `crates/qoob3d-app/src/viewport.rs` |
 | ViewCube | `crates/qoob3d-app/src/viewcube.rs` |
 | Mouse/trackpad → camera | `crates/qoob3d-app/src/navigation.rs` |

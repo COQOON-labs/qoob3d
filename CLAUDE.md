@@ -50,9 +50,19 @@ cargo run -- build [PARTS..]                # in the project folder; also: statu
 cargo run -- task list                      # also: show ID, new TITLE [--body T], set ID STATE [--note T] (as the human)
 cargo run -- export PARTS.. --format 3mf    # stl | 3mf | step, into out/
 cargo run -- render-project <DIR> --out x.png --view iso   # headless picture of the built parts
+                                            #   also: --camera ex,ey,ez,tx,ty,tz --focal 35 (a photo's camera),
+                                            #   --section yz:0 (cut open), --thin 0.4 (mark thin walls),
+                                            #   --print-surfaces (colour faces by how they print),
+                                            #   --plain (transparent, no bed or grid), --edges '#FFE600',
+                                            #   --underlay photo.jpg --opacity 0.5 (the model over a photo),
+                                            #   --crop x,y,w,h (a part of a camera's picture, --size up to 32768),
+                                            #   --poses '-;1,0,0,180' (one cell per print pose of one part)
 cargo run -- bench <DIR>                    # build seconds, peak worker memory, triangles per part
 cargo run -- mcp [DIR]                      # MCP server over stdio for AI agents
+cargo run -- mcp --root <ROOT>              # the same for every project under ROOT; can create projects
 cargo run -- --project <DIR>                # app with the live view of a project
+cargo run --release -- bundle [DIR] [--link]  # macOS: QOOB3D.app into DIR (default /Applications);
+                                            #   --link: the app is always the latest release build
 cargo run -- serve <DIR>                    # the project service itself (its workers: `qoob3d worker`)
 ```
 
@@ -149,12 +159,33 @@ Crate-specific pitfalls are in the respective `crates/<crate>/CLAUDE.md`.
 | R4 | Task inbox with roles and review gate, checks, MCP server with confined file tools and render, `init`, `save`. ADR-0054 | ✅ done |
 | P1 | Performance and memory: parallel booleans, profile algebra, worker recycling, cache eviction, tessellation settings, `bench` | ✅ done |
 | R5 | Findings of the first agent run and of the critic: task binding, guide, API helpers, service hardening | implemented, acceptance run open |
+| R6 | Workspace MCP server for chat clients without a shell: `qoob3d mcp --root <ROOT>` with `project_list`, `project_create` and `in_project` on every project tool (AG-MC-13..16, ADR-0054) | implemented, first run in the Claude desktop app open |
+| R7 | Findings of the first run in the Claude desktop app: `render` with the camera of a photo, a section and marked thin walls, `thin_walls` in scripts, export turns what is too long for the bed (AG-MC-17..19, AG-SC-39, AG-SV-11; agent.md §6.8) | implemented, run with the photos of the Damen 5009 open |
+| R8 | The camera of a photo: `photo_info` (lens from EXIF: JPEG, HEIC, PNG) and `camera_solve` (camera from points known in photo and model, answers the `camera` of `render`) as MCP tools, own code without a new dependency (AG-PH-01/02, AG-MC-20/21, ADR-0058; agent.md §6.9) | implemented, run with real photos open |
+| R9 | Comparing model and photo, and what a larger kit needs, all as options: `render` without backdrop, with edges only, over a photo (`underlay`) and with the camera of photogrammetry (pose, focal length in pixels, principal point, `k1`); `camera_edges` (visible edges as lines in pixels); `overlaps` (parts that share volume); `thin_walls` without the strip beside sharp edges and with the worst places; part option `mirror`; `files_write` (AG-MC-22..26, AG-PH-03/04, AG-SC-40, AG-SV-12, AG-PJ-08; agent.md §6.10) | implemented, run in the Claude desktop app open |
+| F1 | Print report and visible faces: `print_report` as MCP tool and script function (per part in its print pose: bed contact, terraces with step width, overhangs, places that start in the air), part options `visible`/`hidden`, `render` with `print_surfaces` (AG-PR-01/02, AG-PJ-09, AG-SC-41, AG-MC-27/28, ADR-0002; agent.md §6.11) | implemented, run with a real kit open |
+| F2 | Wishes of the agent of 2026-12-10: tool `bodies` (the separate bodies of every part with place, size and gap) and `render` with `crop` (a part of a photo camera's picture at full resolution, `--crop`) (AG-MC-29/30; agent.md §6.11) | implemented, run in the Claude desktop app open |
+| F3 | Pose candidates: tool `pose_candidates` ranks the poses of a part (current, flat faces, sides of the box) by hard rules and a cost of seen overhang and terraces, on a printer's bed, with a contact sheet of the best (`render-project --poses`) (AG-PR-03, AG-MC-31, ADR-0002; agent.md §6.11) | implemented, run with a real kit open |
+| F4 | Fine adjustment of photo cameras: `camera_solve` with `lines` (model edges and photo pixels along them), `start` (adjust a camera found before) and `solve_k1` with its uncertainty and checks against model errors and a focal length given wrong, outliers weighted down (Huber) and named; `camera_edges` hidden by every part (AG-PH-05, AG-MC-25, AG-MC-32, ADR-0058; agent.md §6.10) | ✅ done (run with a real photo, three retests, 2026-12-10) |
+| F5 | Fit sample: tool `fit_sample` writes a part with holes of growing clearance and loose pins, and the assumed values `fit.press`/`fit.slip` that become measured after one print (AG-MC-33, ADR-0002; agent.md §6.11) | implemented, print with a real printer open |
+| K1 | A kit of single-colour pieces, phase 1: part option `kit` (several kits per project, a mirror image in its original's kits), `export {from_kit}`, tool `kit_report` (per piece colour, filaments, bodies, seen faces in its pose, rank of the pose, plate; totals and problems ordered by cost; the plates of the slicer project, overlaps on request) (AG-KT-01/02/06, ADR-0002; agent.md §6.13) | implemented, run with the Damen 5009 1:87 open |
+| T1 | Translucent parts: `color: "#RRGGBBAA"` and `clear`, drawn translucent by the app and `render` (the nearest layer of glass over what is opaque), a translucent filament of its own in the Bambu Studio project (AG-PJ-10, AG-RD-02, AG-SV-13, ADR-0034, ADR-0019; agent.md §6.12) | implemented, run with a real model open |
+| A1 | macOS app: `qoob3d bundle` writes `QOOB3D.app` around the binary (copy or `--link`), app icon for window, Dock and bundle (WA-OP-05/06, ADR-0053) | implemented |
 | C1 | Cleanup 2026-11: lean harness, old interactive path removed, topic ADRs | ✅ done (PR #7) |
 | C2 | Own crate `qoob3d-project` for service, worker, client, MCP and `init` | in progress (branch `project-crate`) |
 | S0 | Workbench service prerequisites WS-PRE-01..06: digest memo outside the lock, kernel fingerprint, `busy`, `summary.json`, idle shutdown, machine-wide worker budget (ADR-0055) | ✅ done |
 
 ## Open items
 
+- **Print tools after F1** (agent.md §6.11, agreed order): a model as a kit
+  of single-colour pieces, specified in agent.md §6.13 (AG-KT-01..06, phases K1 kit report
+  (implemented), K2 seams, K3 joints, K4 assembly; acceptance on the Damen 5009 1:87); colour report,
+  slicer estimate; then the agent's wishes of 2026-12-10: open or closed
+  faces in the exported file. Parked: a float report
+  (mass, waterline, GM, righting moment, ballast) for models that swim.
+- **Several projects open in the app** (the human's wish of 2026-12-10): two to four
+  projects as tabs, later also in windows of their own. Specified as workbench phase S2
+  (`docs/requirements/workspace.md`, WS-MP-01..06), not built yet.
 - **Typed service protocol** instead of indexing `serde_json::Value` on both sides: agreed as
   a separate PR after the cleanup.
 - **App side of the agent workflow:** tasks and annotations in the app, mouse tools that write

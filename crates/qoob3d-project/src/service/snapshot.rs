@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::Service;
 use super::hashes::Hashes;
-use crate::worker::{Declaration, ErrorKind, PartError, key_version};
+use crate::worker::{Declaration, ErrorKind, PartDeclaration, PartError, key_version};
 
 /// What a part or check file declares, or why it does not load.
 pub(crate) type Declared = Result<Declaration, PartError>;
@@ -94,9 +94,14 @@ pub(crate) struct PartSource {
     pub(crate) depends: Vec<String>,
     /// How it lies on the bed for printing (AG-PJ-06).
     pub(crate) print: Option<qoob3d_core::project::PrintPose>,
-    /// `#RRGGBB` and the part it prints with (AG-PJ-07).
+    /// `#RRGGBB` (`#RRGGBBAA` if translucent) and the part it prints with
+    /// (AG-PJ-07, AG-PJ-10).
     pub(crate) color: Option<String>,
     pub(crate) print_with: Option<String>,
+    /// Which of its faces are seen (AG-PJ-09).
+    pub(crate) faces: qoob3d_core::project::Faces,
+    /// The kits it belongs to (AG-KT-01).
+    pub(crate) kits: Vec<String>,
     pub(crate) discovered: Discovered,
     digest: FileDigest,
     modules: Vec<PathBuf>,
@@ -112,6 +117,23 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// The parts as they are declared, for the scripts of checks and
+    /// `/run` (`print_report("Name")`, AG-SC-41).
+    pub(crate) fn declarations(&self) -> Vec<PartDeclaration> {
+        self.parts
+            .iter()
+            .map(|part| PartDeclaration {
+                name: part.name.clone(),
+                depends: part.depends.clone(),
+                print: part.print.clone(),
+                color: part.color.clone(),
+                print_with: part.print_with.clone(),
+                faces: part.faces.clone(),
+                kits: part.kits.clone(),
+            })
+            .collect()
+    }
+
     /// The project with the part files `files` as discovery knows them.
     ///
     /// # Errors
@@ -147,6 +169,8 @@ impl Snapshot {
                     print: part.print,
                     color: part.color,
                     print_with: part.print_with,
+                    faces: part.faces,
+                    kits: part.kits,
                     discovered: discovered.clone(),
                     digest: f.digest,
                     modules: f.modules.clone(),
@@ -166,6 +190,31 @@ impl Snapshot {
             sources.into_iter().map(|p| (p.name.clone(), p)).collect();
         let parts = graph.order().into_iter().filter_map(|name| by_name.remove(name)).collect();
         Ok(Self { config, values, parts, load_errors })
+    }
+
+    /// The parts of the kit `name` in build order (AG-KT-01).
+    ///
+    /// # Errors
+    /// No part is in that kit; the message names the kits there are.
+    pub(crate) fn kit(&self, name: &str) -> Result<Vec<String>, String> {
+        let parts: Vec<String> = self
+            .parts
+            .iter()
+            .filter(|p| p.kits.iter().any(|k| k == name))
+            .map(|p| p.name.clone())
+            .collect();
+        if parts.is_empty() {
+            let mut kits: Vec<&str> =
+                self.parts.iter().flat_map(|p| p.kits.iter().map(String::as_str)).collect();
+            kits.sort_unstable();
+            kits.dedup();
+            return Err(if kits.is_empty() {
+                format!("no part is in kit {name:?}: no part declares the option kit")
+            } else {
+                format!("no part is in kit {name:?}; the kits are {}", kits.join(", "))
+            });
+        }
+        Ok(parts)
     }
 
     pub(crate) fn part(&self, name: &str) -> Option<&PartSource> {
@@ -368,12 +417,20 @@ pub(crate) struct PartView {
     /// The print pose, for parts that declare one (AG-PJ-06).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pose: Option<qoob3d_core::project::PrintPose>,
-    /// `#RRGGBB`, for parts that declare a colour (AG-PJ-07).
+    /// `#RRGGBB` (`#RRGGBBAA` if translucent), for parts that declare a
+    /// colour (AG-PJ-07, AG-PJ-10).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) color: Option<String>,
     /// The part it prints with as one multi-colour object (AG-PJ-07).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) print_with: Option<String>,
+    /// `visible` and `hidden`, for parts that say which faces are seen
+    /// (AG-PJ-09).
+    #[serde(flatten)]
+    pub(crate) faces: qoob3d_core::project::Faces,
+    /// The kits it belongs to (AG-KT-01).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) kits: Vec<String>,
 }
 
 /// The record of `name`, completed from the cache folder on first use.
@@ -524,6 +581,8 @@ impl Service {
                 pose: part.print.clone(),
                 color: part.color.clone(),
                 print_with: part.print_with.clone(),
+                faces: part.faces.clone(),
+                kits: part.kits.clone(),
             });
             keys.insert(&part.name, expected);
         }
