@@ -1019,6 +1019,19 @@ show(fdm::plate_with_hole(30, 4, 0.2), "plate");
 print(fdm::CLEARANCE);
 ```
 
+Several modules may define a function of the same name: a direct call inside a module runs the
+module's own. In these cases Rhai silently runs another function of that name, so give the
+helpers names of their own there:
+
+- a function passed by its bare name (`list.map(grow)`): the script's `grow`, if it has one with
+  as many parameters; `list.map(|x| grow(x))` runs the module's own;
+- a closure handed to a function of another module (`a::apply(|x| x * k())`): the `k` of `a`,
+  if it has one;
+- a function of the script, or of a calling module, named like one of this API (`fn pin(d, l)`):
+  modules called from there get it instead of the API's;
+- a method declared for a type (`fn int.own()`) in the script: it comes before a module's own
+  `fn own()`.
+
 ## Project parts and values
 
 In a project folder the files `parts/*.rhai` declare parts;

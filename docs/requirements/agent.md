@@ -224,6 +224,7 @@ bind them.
 | AG-SC-20 | `expect_eq(actual, expected, text)` records both values (ints, floats exactly, strings, bools). |
 | AG-SC-21 | `s.mass(density_g_cm3)` in grams; `section(s, plane, offset)` returns the cut profile (`"xy"`, `"xz"`, `"yz"` at the offset) with `.area()`. |
 | AG-SC-22 | Print analysis (first step of concept milestone 4): `overhangs(s, max_angle_deg)` returns the total area in mm^2 of faces whose downward normal is steeper than the limit, excluding faces on the bed plane z = min; `bed_area(s)` returns the area in contact with z = min. Both are exact on planar faces and within 1 % on curved ones. |
+| AG-SC-42 | A direct call (`f(…)`, `x.f(…)`) inside a function of a module runs the function of that module, whatever other modules or the script itself define under the same name, and in whatever order they are called (bug of Rhai 1.27.0, found on the Damen 5009 in 1:200: a hull half 6 % too large without an error). What Rhai still looks up elsewhere (a function passed by its bare name, a closure handed to another module, a typed method, a script function named like one of the API) is listed under `import` in `docs/script-api.md`. |
 
 ### 6.5 Mesh import (second agent run)
 

@@ -35,10 +35,11 @@ const CORE_FILES: [&str; 13] = [
 const DECLARATION_ONLY: [&str; 3] = ["COLOR_NAMES", "Mesh", "parse_color"];
 
 /// The path packages cargo builds the kernel with, and their folders.
-const PATH_PACKAGES: [(&str, &str); 3] = [
+const PATH_PACKAGES: [(&str, &str); 4] = [
     ("qoob3d-kernel", "crates/qoob3d-kernel"),
     ("qoob3d-core", "crates/qoob3d-core"),
     ("opencascade-sys", "third_party/opencascade-sys"),
+    ("rhai", "third_party/rhai"),
 ];
 
 /// The workspace root.
@@ -112,16 +113,22 @@ fn resolved_kernel_dependencies() -> BTreeSet<String> {
 }
 
 /// The names of the normal and build dependencies in the `Cargo.toml` of
-/// `folder` (`[dependencies]`, `[build-dependencies]` and their
-/// `[target.….…]` forms), read line by line.
+/// `folder` (`[dependencies]`, `[build-dependencies]`, their `[target.….…]`
+/// forms and one table per dependency, `[dependencies.NAME]`), read line by
+/// line.
 fn manifest_dependencies(folder: &str) -> BTreeSet<String> {
     let text = std::fs::read_to_string(root().join(folder).join("Cargo.toml")).expect("manifest");
     let mut names = BTreeSet::new();
     let mut listing = false;
     for line in text.lines().map(str::trim) {
         if let Some(header) = line.strip_prefix('[') {
-            let kind = header.trim_end_matches(']').rsplit('.').next().unwrap_or_default();
-            listing = kind == "dependencies" || kind == "build-dependencies";
+            let lists = |key: &str| key == "dependencies" || key == "build-dependencies";
+            let mut keys = header.trim_end_matches(']').rsplit('.');
+            let last = keys.next().unwrap_or_default();
+            listing = lists(last);
+            if keys.next().is_some_and(lists) {
+                names.insert(last.to_owned());
+            }
         } else if listing && !line.is_empty() && !line.starts_with('#') {
             let name = line.split(['=', '.', ' ']).next().unwrap_or_default();
             names.insert(name.to_owned());
@@ -351,8 +358,8 @@ fn core_files_the_kernel_runs() -> BTreeSet<String> {
 
 /// The fingerprint as `build.rs` must compute it: the number of files, then
 /// every file of the kernel (`Cargo.toml`, `build.rs`, `cpp/`, `src/`), of
-/// the OCCT fork (`Cargo.toml`, `build.rs`, `include/`, `src/`, `OCCT/`) and
-/// the [`CORE_FILES`] of `qoob3d-core`,
+/// the OCCT fork (`Cargo.toml`, `build.rs`, `include/`, `src/`, `OCCT/`), of
+/// the Rhai copy (`Cargo.toml`, `src/`) and the [`CORE_FILES`] of `qoob3d-core`,
 /// sorted by its path from the workspace root, as length-prefixed path and
 /// bytes; then the number of locked dependencies and each `name version
 /// source` line, sorted and length-prefixed. Written here a second time, so
@@ -369,6 +376,9 @@ fn kernel_fingerprint_now() -> String {
     }
     for part in ["Cargo.toml", "build.rs", "include", "src", "OCCT"] {
         walk(&format!("third_party/opencascade-sys/{part}"), &mut files);
+    }
+    for part in ["Cargo.toml", "src"] {
+        walk(&format!("third_party/rhai/{part}"), &mut files);
     }
     for file in CORE_FILES {
         walk(&format!("crates/qoob3d-core/{file}"), &mut files);

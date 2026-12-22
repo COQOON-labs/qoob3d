@@ -4,7 +4,8 @@
 //!
 //! - the files of `qoob3d-kernel` (`Cargo.toml`, `build.rs`, `cpp/`, `src/`)
 //!   and of the OCCT fork `third_party/opencascade-sys` (`Cargo.toml` with
-//!   the pinned OCCT version, `build.rs`, `include/`, `src/`, `OCCT/`);
+//!   the pinned OCCT version, `build.rs`, `include/`, `src/`, `OCCT/`)
+//!   and of the Rhai copy `third_party/rhai` (`Cargo.toml`, `src/`);
 //! - the files of `qoob3d-core` whose code the kernel runs while it builds
 //!   ([`CORE`]: lettering, mesh readers, mesh welding), not its tasks or
 //!   project folder code;
@@ -31,6 +32,8 @@ const KERNEL: (&str, [&str; 4]) =
 /// The same of the OCCT fork.
 const FORK: (&str, [&str; 5]) =
     ("third_party/opencascade-sys", ["Cargo.toml", "build.rs", "include", "src", "OCCT"]);
+/// The same of the Rhai copy.
+const RHAI: (&str, [&str; 2]) = ("third_party/rhai", ["Cargo.toml", "src"]);
 /// The files of `qoob3d-core` the kernel runs while it builds: its manifest,
 /// the zip reader of 3MF (`export.rs`), lettering, mesh import, welding and
 /// the wall thickness of `thin_walls`, and for `print_report` the print
@@ -56,8 +59,12 @@ const CORE: (&str, [&str; 13]) = (
     ],
 );
 /// The path packages cargo builds the kernel with, and their folders.
-const PATH_PACKAGES: [(&str, &str); 3] =
-    [("qoob3d-kernel", KERNEL.0), ("qoob3d-core", CORE.0), ("opencascade-sys", FORK.0)];
+const PATH_PACKAGES: [(&str, &str); 4] = [
+    ("qoob3d-kernel", KERNEL.0),
+    ("qoob3d-core", CORE.0),
+    ("opencascade-sys", FORK.0),
+    ("rhai", RHAI.0),
+];
 
 /// Every file under `rel` (relative to `root`, with `/`).
 fn walk(root: &Path, rel: &str, out: &mut Vec<String>) {
@@ -179,8 +186,12 @@ fn main() {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let root = Path::new(&manifest).join("../..");
     let mut files = Vec::new();
-    for (folder, parts) in [(KERNEL.0, &KERNEL.1[..]), (FORK.0, &FORK.1[..]), (CORE.0, &CORE.1[..])]
-    {
+    for (folder, parts) in [
+        (KERNEL.0, &KERNEL.1[..]),
+        (FORK.0, &FORK.1[..]),
+        (RHAI.0, &RHAI.1[..]),
+        (CORE.0, &CORE.1[..]),
+    ] {
         for part in parts {
             let rel = format!("{folder}/{part}");
             println!("cargo:rerun-if-changed={}", root.join(&rel).display());

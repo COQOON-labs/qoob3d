@@ -137,6 +137,7 @@ flowchart TD
     kernel --> core
     render --> core
     kernel --> occsys[third_party/opencascade-sys<br/>fork, ADR-0004]
+    kernel --> rhai[third_party/rhai<br/>1.27.0 with a fix, ADR-0053]
 ```
 
 ## Where do I find what?

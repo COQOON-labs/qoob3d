@@ -1,6 +1,7 @@
 //! Script kernel hardening: docs/requirements/agent.md §6.1 AG-HD-02
 //! (script size limits of declaration discovery) and AG-HD-06 (`import` with
-//! a non-literal path), ADR-0053.
+//! a non-literal path), §6.4 AG-SC-42 (functions of the same name in several
+//! modules), ADR-0053.
 //!
 //! AG-HD-02: declaration discovery (`PartMode::Declare`) runs with string
 //! 65536 bytes, array 10000 elements, map 1000 entries; exceeding one is
@@ -253,6 +254,43 @@ fn ag_hd_06_non_literal_import_is_refused_in_declare_mode_too() {
     let source = "let m = \"lib/x\";\nimport m as x;\npart(\"P\", #{}, |deps| x::X);\n";
     let e = run(source, &options).expect_err("a non-literal import must fail");
     assert_eq!(position(&e).0, 2, "{e:?}");
+}
+
+// ---------------------------------------------------------------------------
+// AG-SC-42: functions of the same name in several modules
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ag_sc_42_a_module_calls_its_own_function_whatever_other_modules_define() {
+    // Two modules with a `k` of their own, called three times each: Rhai
+    // 1.27.0 remembered the `k` of the module called first, so `b::side()`
+    // was 30 instead of 60 and the part came out wrong without an error.
+    let project = scratch("same_name_in_modules");
+    std::fs::create_dir_all(project.join("lib")).expect("create lib/");
+    for (name, k) in [("a", 10), ("b", 20)] {
+        let module = format!(
+            "fn k() {{ {k} }}\nfn side() {{ k() + k() + k() }}\n\
+             fn method() {{ let x = 0; x.own() + x.own() + x.own() }}\nfn own() {{ {k} }}\n"
+        );
+        std::fs::write(project.join(format!("lib/{name}.rhai")), module).expect("write module");
+    }
+    let options = RunOptions { project_dir: Some(project), ..RunOptions::default() };
+    let imports = "import \"lib/a\" as a;\nimport \"lib/b\" as b;\n";
+    for (body, expected) in [
+        ("print(a::side()); print(b::side()); print(a::side());", ["30", "60", "30"]),
+        ("print(b::side()); print(a::side()); print(b::side());", ["60", "30", "60"]),
+        ("print(a::method()); print(b::method()); print(a::method());", ["30", "60", "30"]),
+        // The script's own `k` and those of the modules.
+        ("fn k() { 1 }\nprint(k() + k() + k()); print(b::side()); print(k());", ["3", "60", "1"]),
+    ] {
+        let out = run_ok(&format!("{imports}{body}\n"), &options);
+        assert_eq!(out.printed, expected, "{body}");
+    }
+    // In the closure of a part, as a project has it: 30 x 60 x 10 mm.
+    let part =
+        "part(\"P\", #{}, |deps| box(a::side(), b::side(), 10));\nprint(part(\"P\").bbox().size);";
+    let out = run_ok(&format!("{imports}{part}\n"), &options);
+    assert_eq!(out.printed, ["[30.0, 60.0, 10.0]"]);
 }
 
 // ---------------------------------------------------------------------------

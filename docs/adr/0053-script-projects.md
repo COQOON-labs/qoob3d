@@ -57,6 +57,10 @@ and is made from the BREP of the original by a transform, without running the cl
   return "valid" results that are wrong; freeform bodies get the rules below.
 - The API reference `docs/script-api.md` is product surface: every example in it runs in the
   kernel tests, and it is served to agents over MCP.
+- **Rhai 1.27.0 is a copy in `third_party/rhai` with one fix of upstream** (AG-SC-42, decided
+  2026-12-22). As released, two modules with a function of the same name got each other's: a
+  part came out as 30 x 30 instead of 30 x 60 mm, without an error. Upstream has the fix, but no
+  release. The copy goes once 1.28 is on crates.io (`third_party/rhai/README.md`).
 
 ### Booleans on freeform bodies (AG-SC-25…26, measured on a real model)
 
@@ -170,6 +174,10 @@ newer clients then talk to.
 - **Models as Rust source compiled per part** – seconds of compile time per change.
 - **Lua or JavaScript engines** – need C code or a large runtime; Rhai is pure Rust and
   sandboxed by default.
+- **Refusing two modules with a function of the same name** instead of fixing Rhai – breaks
+  projects that are right, and misses functions that shadow a built-in one.
+- **Rhai from its Git repository** – brings everything else that is unreleased, and
+  `deny.toml` allows crates.io only.
 - **OCCT in a thread of the service** – a segfault or memory blow-up would take down the
   service.
 - **One fuzzy value for every boolean** – right for the cuts, destroyed the union (see above).
@@ -182,6 +190,7 @@ newer clients then talk to.
 ## References
 
 - Code: `crates/qoob3d-kernel/src/script.rs`, `crates/qoob3d-kernel/src/script/`,
+  `third_party/rhai/`,
   `crates/qoob3d-core/src/project/`, `crates/qoob3d-core/src/qmesh.rs`,
   `crates/qoob3d-project/src/{service.rs,worker.rs}`, `crates/qoob3d-app/src/{cli.rs,live.rs}`,
   `crates/qoob3d-project/src/service/{pool,jobs,snapshot}.rs`
