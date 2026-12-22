@@ -103,7 +103,7 @@ impl Mcp {
     pub(crate) fn start(command: &mut Command, p: &Project) -> Self {
         let log = p.root.join("mcp.log");
         let err = std::fs::OpenOptions::new().create(true).append(true).open(&log);
-        let mut child = command
+        let mut child = crate::support::isolated(command, &p.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(err.expect("open mcp.log"))
@@ -205,7 +205,8 @@ impl Mcp {
     }
 
     /// `tools/call`: one text content with the JSON envelope, `isError` =
-    /// `!ok` (AG-MC-02); only a successful `render` has a second content.
+    /// `!ok` (AG-MC-02); only a successful `render` and `pose_candidates`
+    /// with `picture` have a second content, the image.
     pub(crate) fn call(&mut self, tool: &str, arguments: &Value) -> Tool {
         self.called.insert(tool.to_owned());
         let params = json!({"name": tool, "arguments": arguments});
@@ -222,7 +223,9 @@ impl Mcp {
         });
         let ok = check_envelope(&envelope);
         assert_eq!(result["isError"], json!(!ok), "{tool}: isError = !ok: {text}");
-        let contents = if tool == "render" && ok { 2 } else { 1 };
+        let pictured =
+            tool == "render" || tool == "pose_candidates" && arguments["picture"] == true;
+        let contents = if pictured && ok { 2 } else { 1 };
         assert_eq!(content.len(), contents, "{tool}: number of contents: {text}");
         Tool { envelope, content }
     }

@@ -1,0 +1,2 @@
+# Vendored: stays as upstream formats it, so that a diff shows only our change.
+disable_all_formatting = true

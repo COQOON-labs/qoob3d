@@ -56,28 +56,54 @@ flowchart LR
    only records), and in a worker too: the service never evaluates a script (ADR-0055);
    `/status` answers from the last known declarations and lists files that do not load per
    file. Cache entries `.qoob3d/cache/<part>/<key>.{brep,qmsh,json}` are written by the
-   worker and carry whether the mesh is watertight.
+   worker and carry whether the mesh is watertight. Files enter the cache key as their
+   SHA-256, which the service remembers by path, size and modification time and never computes
+   while it holds its lock; large imports are hashed in the background, keys are remembered
+   with their inputs and workers run at nice 10, so `/status` stays within its 100 ms. The key
+   includes a fingerprint of the kernel sources, the OCCT fork, the core code the kernel runs
+   and the kernel's locked dependencies (`qoob3d-project/build.rs`). The service writes `.qoob3d/summary.json` (counts of part,
+   check, job and load-error states) for overviews that read files only, stops after
+   `[service] idle_min` without requests and jobs, and shares a machine-wide budget of busy
+   workers with the services of other projects through slot lock files in the per-user
+   runtime folder (ADR-0055, `docs/requirements/workspace.md` S0).
    The service is for local tools only (ADR-0055): a random token per start in
    `.qoob3d/service.json` is required as `X-Qoob3d-Token`, requests with an `Origin` or a
    foreign `Host` get 403 before routing; clients (`client::Client`: app, CLI, MCP,
    `render-project`) read port and token from that file, again whenever there is no answer,
-   and percent-encode names in paths. A panic in a job thread fails the job with kind
-   `crash`; the worker it held is replaced.
+   and percent-encode names in paths. A service that runs (its process is alive and holds
+   `service.lock`) but does not answer is reported as `busy`; the client starts no second
+   one. A panic in a job thread fails the job with kind `crash`; the worker it held is
+   replaced.
 4. **Tasks, checks, MCP** (ADR-0054, `docs/requirements/agent.md` §4): `tasks/NNNN-slug.md`
    is the task inbox; the service serves it (`/tasks`, `/task/<id>`) and evaluates the review
    gate from its own part and check states (a task needs a part and a check bound, which the
    agent binds with `task_update`; load errors are reported as such; task writes are
    serialised). `checks/*.rhai` declare checks (`check`, `expect…`); `/check` builds stale
    parts and runs each check as one worker request; a result is stale once a part it read was
-   rebuilt or its file changed. `/run` and `/measure` are worker requests that write nothing;
+   rebuilt or its file changed. `/run`, `/measure` and `/overlaps` (every pair of parts that
+   shares volume, one worker request per pair whose boxes overlap) write nothing;
    `/save` commits with the `git` executable only when parts and checks are green, only
    project paths, and only when the project folder is the top level of its repository.
    `qoob3d mcp [DIR]` is a JSON-RPC 2.0 server on stdio (hand-written, synchronous): its tools
    forward to the service over HTTP as role `agent`, file tools are confined to the project
    folders, `render` runs `qoob3d render-project` in a child process and returns the PNG
-   (several views as one labelled contact sheet); the script API reference, guide and
+   (several views as one labelled contact sheet, or the picture of a photo's camera; a
+   section cuts the bodies open, thin walls are marked); `photo_info` reads the lens of a
+   photo in the project from its EXIF data and `camera_solve` finds a photo's camera from
+   points known in photo and model, both pure code in `qoob3d-core` (ADR-0058), so `render`
+   can show the model as the photo shows the original: without the scene's backdrop, as
+   edges only, or over the photo itself, which the `render-project` process decodes;
+   `camera_edges` answers the model's visible edges as lines in the pixels of that camera,
+   computed in the MCP process from the part meshes (`qoob3d_project::scene`); `print_report`
+   tells from the same meshes how every part prints in the pose it declares (bed contact,
+   terraces, overhangs, and those of the faces a part declares as seen), and `render` colours
+   the model by it (`qoob3d_project::printing` on `qoob3d_core::mesh::printing`, ADR-0002);
+   the script API reference, guide and
    examples are embedded in the binary, and `qoob3d init` writes the files the reference
-   examples read to `lib/examples/`.
+   examples read to `lib/examples/`. `qoob3d mcp --root <ROOT>` serves every project directly
+   under a folder for clients without a shell: each project tool names its project
+   (`in_project`), `project_list` and `project_create` list and create projects, and the
+   server keeps no current project.
 5. **App** (`qoob3d-app`): opens a project (`--project`, folder dialog, Cmd/Ctrl+O), starts
    the service if needed, and a `Poller` thread polls `/status` and loads changed meshes
    (`docs/requirements/project-app.md`). Without a project it shows an empty state. Panels
@@ -94,8 +120,8 @@ flowchart LR
 | --- | --- | --- |
 | App main/UI (winit, eframe) | egui context, `Viewport` (Camera, Renderer), `Live` | do HTTP or wait for the service |
 | App `Poller` thread | the service client | touch UI or GPU types |
-| `qoob3d serve`: connection threads, `qoob3d-jobs` runner, one thread per running part | jobs, part records, worker pool | run OCCT, block `/status` behind a build |
-| `qoob3d worker` (process) | the OCCT shapes of one build | outlive its service (exits when stdin closes) |
+| `qoob3d serve`: connection threads, `qoob3d-jobs` runner, one thread per running part, `qoob3d-declare` per discovered file, `qoob3d-hash` (large imports), `qoob3d-summary`, `qoob3d-idle` | jobs, part records, worker pool, digest memo, held worker slots | run OCCT, read or hash files while holding the service lock, block `/status` behind a build |
+| `qoob3d worker` (process, nice 10 below its service) | the OCCT shapes of one build | outlive its service (exits when stdin closes) |
 
 ## Crate dependencies (enforced by `cargo xtask check`, ADR-0036)
 
@@ -111,6 +137,7 @@ flowchart TD
     kernel --> core
     render --> core
     kernel --> occsys[third_party/opencascade-sys<br/>fork, ADR-0004]
+    kernel --> rhai[third_party/rhai<br/>1.27.0 with a fix, ADR-0053]
 ```
 
 ## Where do I find what?
@@ -133,10 +160,16 @@ flowchart TD
 | Service client (project folder, token, HTTP) | `crates/qoob3d-project/src/client.rs` |
 | CLI clients `build`, `status`, `export`, `values`, `check`, `task` | `crates/qoob3d-app/src/service_cli.rs` |
 | MCP server (tools, confined files, render, embedded reference and guide) | `crates/qoob3d-project/src/mcp.rs`, `src/mcp/` |
+| Camera of a photo (EXIF reader, camera from point pairs, pose and lens of photogrammetry, visible edges) | `crates/qoob3d-core/src/photo.rs`, `src/photo/`, `crates/qoob3d-project/src/mcp/{photo,camera,edges}.rs` |
+| Wall thickness and rays through a mesh | `crates/qoob3d-core/src/mesh/{thickness,hierarchy}.rs` |
+| Print report (finish of the surface in a print pose, visible faces of a part) | `crates/qoob3d-core/src/mesh/printing.rs`, `crates/qoob3d-core/src/project/faces.rs`, `crates/qoob3d-kernel/src/script/printing.rs`, `crates/qoob3d-project/src/printing.rs`, `src/mcp/printing.rs` |
+| The separate bodies of a part | `crates/qoob3d-core/src/mesh/bodies.rs`, `crates/qoob3d-project/src/mcp/bodies.rs` |
+| Parts that share volume | `crates/qoob3d-project/src/service/overlaps.rs` |
 | `qoob3d init` | `crates/qoob3d-project/src/init.rs` |
-| `qoob3d render-project`, contact sheet | `crates/qoob3d-app/src/project_render.rs`, `src/project_render/sheet.rs` |
+| `qoob3d render-project`, contact sheet, photo underlay | `crates/qoob3d-app/src/project_render.rs`, `src/project_render/{sheet,underlay}.rs`; meshes from `crates/qoob3d-project/src/scene.rs` |
 | Script project shown live (poller, view model) | `crates/qoob3d-app/src/live.rs` |
 | App, panels (toolbar, browser, empty state) | `crates/qoob3d-app/src/{app,panels}.rs` |
+| macOS app bundle (`qoob3d bundle`), app icon | `crates/qoob3d-app/src/bundle.rs`, `crates/qoob3d-app/assets/` |
 | Viewport widget, overlays, navigation bar | `crates/qoob3d-app/src/viewport.rs` |
 | ViewCube | `crates/qoob3d-app/src/viewcube.rs` |
 | Mouse/trackpad → camera | `crates/qoob3d-app/src/navigation.rs` |

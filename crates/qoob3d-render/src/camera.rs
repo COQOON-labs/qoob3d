@@ -110,6 +110,39 @@ impl Default for Camera {
 }
 
 impl Camera {
+    /// A perspective camera at `eye` that looks at `target` with the
+    /// vertical field of view `fov_y` (radians), world +Z up in the image
+    /// and then rolled by `roll` (radians) clockwise about its viewing
+    /// direction, as seen from behind it: the camera of a photo (AG-MC-17).
+    /// `None` if `eye` and `target` are the same point.
+    pub fn looking(eye: Vec3, target: Vec3, roll: f32, fov_y: f32) -> Option<Self> {
+        let distance = (eye - target).length();
+        if !distance.is_finite() || distance < MIN_DISTANCE {
+            return None;
+        }
+        // Local z points backwards: a clockwise roll about the viewing
+        // direction is a negative turn about it.
+        let rotation = Self::rotation_looking_from(eye - target) * Quat::from_rotation_z(-roll);
+        Some(Self {
+            target,
+            distance,
+            rotation: rotation.normalize(),
+            fov_y,
+            projection: Projection::Perspective,
+        })
+    }
+
+    /// The same view with `target` moved along the viewing direction to the
+    /// depth `depth` in front of the eye: near plane, grid and edge offsets
+    /// follow the distance to what is looked at, not to an arbitrary point.
+    #[must_use]
+    pub fn focused_at(mut self, depth: f32) -> Self {
+        let (eye, forward) = (self.eye(), self.forward());
+        self.distance = depth.clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.target = eye + forward * self.distance;
+        self
+    }
+
     /// Orients the camera so it looks at `target` from direction `dir`,
     /// keeping world +Z pointing up on screen (top/bottom views: +Y/-Y up).
     pub fn look_from(&mut self, dir: Vec3) {
@@ -255,6 +288,33 @@ impl Camera {
         let half_fov = 0.5 * self.fov_y.min(self.fov_y * aspect.min(1.0));
         self.target = Vec3::from(bounds.center());
         self.distance = (radius / half_fov.sin() * 1.15).clamp(MIN_DISTANCE, MAX_DISTANCE);
+    }
+
+    /// Frames the bounding box as tightly as the view allows: its
+    /// corners, projected onto the image plane, fill the image up to the
+    /// margin `1 / FIT_MARGIN` (keeps orientation; for orthographic images).
+    /// [`Camera::fit`] frames the bounding sphere, which leaves a long part
+    /// a quarter of the image wide.
+    pub fn fit_tight(&mut self, bounds: Aabb, aspect: f32) {
+        const FIT_MARGIN: f32 = 1.04;
+        let (right, up) = (self.right(), self.up());
+        let center = Vec3::from(bounds.center());
+        let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+        for i in 0..8 {
+            let corner = Vec3::new(
+                if i & 1 == 0 { bounds.min[0] } else { bounds.max[0] },
+                if i & 2 == 0 { bounds.min[1] } else { bounds.max[1] },
+                if i & 4 == 0 { bounds.min[2] } else { bounds.max[2] },
+            ) - center;
+            let p = Vec2::new(corner.dot(right), corner.dot(up));
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let mid = (lo + hi) * 0.5;
+        let half = ((hi - lo) * 0.5).max(Vec2::splat(1e-3));
+        let half_height = half.y.max(half.x / aspect.max(1e-6)) * FIT_MARGIN;
+        self.target = center + right * mid.x + up * mid.y;
+        self.distance = (half_height / (0.5 * self.fov_y).tan()).clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
     /// Smooth transition from `a` to `b` for `t` in [0, 1] (ViewCube,

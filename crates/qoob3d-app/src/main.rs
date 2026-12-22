@@ -1,7 +1,7 @@
 //! QOOB3D – parametric CAD for FDM printing.
 
 use clap::Parser as _;
-use qoob3d_app::{app, cli, project_render, service_cli, smoke};
+use qoob3d_app::{app, bundle, cli, project_render, service_cli, smoke};
 use qoob3d_project::{client, init, mcp, service, worker};
 
 fn main() -> anyhow::Result<()> {
@@ -20,13 +20,16 @@ fn main() -> anyhow::Result<()> {
         Some(cli::Command::Worker) => return worker::run(),
         Some(cli::Command::Bench { dir }) => std::process::exit(service::bench(dir)),
         Some(cli::Command::Init { dir }) => return init::run(dir),
-        Some(cli::Command::RenderProject { dir, out, view, views, size, parts }) => {
-            let one = [*view];
-            let views = if views.is_empty() { &one[..] } else { views };
-            let views: Vec<_> = views.iter().map(|v| (*v).into()).collect();
-            return project_render::run(dir, out, &views, *size, parts);
+        Some(cli::Command::Bundle { dir, link }) => return bundle::run(dir, *link),
+        Some(cli::Command::RenderProject(args)) => {
+            return project_render::run(&args.dir, &args.out, &args.scene(), &args.picture());
         }
-        Some(cli::Command::Mcp { dir }) => return mcp::run(dir.as_deref()),
+        Some(cli::Command::Mcp { dir, root }) => {
+            return match root {
+                Some(root) => mcp::run_workspace(root),
+                None => mcp::run(dir.as_deref()),
+            };
+        }
         Some(cli::Command::Project(command)) => std::process::exit(service_cli::run(command)),
         None => {}
     }
@@ -50,6 +53,7 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("QOOB3D")
+            .with_icon(bundle::icon()?)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([800.0, 500.0]),
         renderer: eframe::Renderer::Wgpu,
