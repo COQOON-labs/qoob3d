@@ -47,9 +47,7 @@ pub fn printer(id: Option<&str>) -> Result<(&'static str, Bed), String> {
     let profile = PrinterProfile::by_id(id).ok_or_else(|| {
         format!("no printer {id:?} in the printer database; the default is {DEFAULT_PRINTER_ID}")
     })?;
-    // The exclusion zones of the printers are boxes at the bed's origin.
-    let corner =
-        profile.exclude_area.iter().fold([0.0f32; 2], |c, p| [c[0].max(p[0]), c[1].max(p[1])]);
+    let corner = profile.corner_zone();
     Ok((profile.id, Bed { size: profile.size(), corner, height: profile.max_height_mm }))
 }
 

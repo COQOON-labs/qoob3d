@@ -2,7 +2,8 @@
 //! FDM printer, by `qoob3d_core::mesh::printing` on the mesh the project
 //! exports. A shape is measured as it stands; a part named as a string is
 //! measured in the print pose it declares, with the faces it declares
-//! visible (AG-PJ-06, AG-PJ-09), so a check cannot drift from the part.
+//! visible (AG-PJ-06, AG-PJ-09), so a check cannot drift from the part. A
+//! part that prints inside a host (`print_with`) lies as its host does.
 
 use std::rc::Rc;
 
@@ -77,8 +78,15 @@ pub(super) fn register(engine: &mut Engine, mesh: Mesh, parts: &Rc<Parts>) {
         move |name: &str, o: &Map| -> Rr<Map> {
             let asked = Asked::parse(o)?;
             let shape = parts.shape(name)?;
-            let declared = parts.declared(name).map(|part| (part.print, part.faces));
-            asked.report(&shape, mesh, declared.unwrap_or_else(as_it_stands))
+            let Some(own) = parts.declared(name) else {
+                return asked.report(&shape, mesh, as_it_stands());
+            };
+            let host = own.print_with.as_deref().and_then(|host| {
+                parts.read(host);
+                parts.declared(host)
+            });
+            let pose = host.map_or(own.print, |host| host.print);
+            asked.report(&shape, mesh, (pose, own.faces))
         }
     };
     let by_name = named(parts);

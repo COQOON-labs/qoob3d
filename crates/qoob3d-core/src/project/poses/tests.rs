@@ -124,6 +124,35 @@ fn ag_pr_03_a_pose_must_fit_the_bed_and_the_height() {
 }
 
 #[test]
+fn ag_pr_03_a_pose_fits_beside_the_corner_zone_or_not_at_all() {
+    // The P1S: 246 x 246 mm of room with 18 x 28 mm less at one corner.
+    let bed = Bed { size: [256.0, 256.0], corner: [18.0, 28.0], height: 250.0 };
+    let lying = |w: f32, d: f32| {
+        let found = ranked(&block([0.0; 3], [w, d, 2.0]), None, Some(&bed));
+        found.into_iter().find(|c| c.current).expect("the pose it has").rejected
+    };
+    assert_eq!(lying(220.0, 240.0), [], "beside the zone");
+    assert_eq!(lying(240.0, 220.0), [], "after a quarter turn");
+    assert_eq!(lying(240.0, 240.0), [Rejected::DoesNotFitTheBed], "over it at every turn");
+}
+
+/// The exclusion zones of some printers are no box at a corner: a frame, or
+/// a strip at the back. A small part fits every bed.
+#[test]
+fn ag_pr_03_a_small_part_fits_the_bed_of_every_printer() {
+    let cube = block([0.0; 3], [20.0, 20.0, 20.0]);
+    for profile in crate::printer::PRINTERS {
+        let bed = Bed {
+            size: profile.size(),
+            corner: profile.corner_zone(),
+            height: profile.max_height_mm,
+        };
+        let found = ranked(&cube, None, Some(&bed));
+        assert_eq!(found[0].rejected, [], "{}", profile.id);
+    }
+}
+
+#[test]
 fn ag_pr_03_the_faces_that_are_seen_decide_the_rank() {
     let ramp = ramp();
     // Only the slope is seen.

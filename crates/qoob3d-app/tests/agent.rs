@@ -955,6 +955,25 @@ fn check_measure(s: &Service) {
     assert_refused(&post(s, "/measure", &json!({})), &[], "a measure without a");
 }
 
+/// The distance of freeform bodies that overlap comes as rounding noise
+/// (3.6e-16 mm), not as 0: they share a volume all the same.
+#[test]
+fn ag_sv_06_overlapping_freeform_parts_have_a_common_volume() {
+    let p = Project::new("measure-freeform", "");
+    p.write(
+        "parts/loft.rhai",
+        "part(\"Loft\", #{}, |deps| loft([rect(40, 20).at_z(0), circle(30).at_z(20)], \
+         #{ smooth: true }));\n\
+         part(\"Slab\", #{}, |deps| box(200, 200, 10).move(0, 0, 2));\n",
+    );
+    let s = Service::start(&p);
+    build_all(&s);
+    let m = post_ok(&s, "/measure", &json!({"a": "Loft", "b": "Slab"}));
+    assert!(f(&m["distance"]) < POS, "{m}");
+    // 10 mm of a body whose sections grow from 40 x 20 mm to 60 mm across.
+    assert!((8000.0 * 0.9..28_274.0).contains(&f(&m["common_volume"])), "{m}");
+}
+
 // ===========================================================================
 // AG-SV-07: save
 // ===========================================================================

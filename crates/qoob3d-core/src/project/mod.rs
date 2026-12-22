@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 pub use faces::{FaceRule, Faces};
 pub use graph::{Graph, PartDecl};
 pub use imports::resolve_imports;
-pub use plates::{COLOR_NAMES, Placement, color_text, parse_color, plates};
+pub use plates::{COLOR_NAMES, Lying, Placement, color_text, lying, parse_color, plates};
 pub use pose::{ARRANGE_GAP_MM, PrintPose, arrange, turn_to_fit};
 pub use values::{Value, ValueStatus, Values};
 

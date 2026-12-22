@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use qoob3d_core::project::Values;
 use serde_json::{Value, json};
 
 /// The part file, the values file and the part the sample declares.
@@ -27,32 +28,49 @@ const CLEARANCES: [f64; 7] = [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3];
 /// Most holes on one plate.
 const MOST_HOLES: usize = 12;
 
-/// The values before the sample is printed: typical of FDM.
-const VALUES: &str = "\
+/// The head of the values file.
+const VALUES_HEAD: &str = "\
 # Clearance per side of a pin in a hole, mm, as hole(d, l, clearance) takes it.
 # Assumed until the fit sample (parts/fit_sample.rhai) is printed and tried:
 # then write what fits, the printer and filament as source, status \"measured\".
+";
 
+/// The values of a sample, each with its entry before the sample is
+/// printed: typical of FDM.
+const VALUES: [(&str, &str); 2] = [
+    (
+        "fit.press",
+        "
 # The smallest clearance at which a pin goes in when pressed and holds.
 [fit.press]
 value = 0.1
 source = \"typical of FDM, before the fit sample is printed\"
 status = \"assumption\"
-
+",
+    ),
+    (
+        "fit.slip",
+        "
 # The smallest clearance at which a pin slides in and turns freely.
 [fit.slip]
 value = 0.2
 source = \"typical of FDM, before the fit sample is printed\"
 status = \"assumption\"
-";
+",
+    ),
+];
 
-/// What to do next, the answer's `next`.
-const NEXT: &str = "Build it and export it (export {parts: [\"Fit sample\"], format: \"3mf\"}); \
-    the human prints it flat as it lies, tries a pin in every hole from the top and says which \
-    holes fit (the number at a hole is its clearance in hundredths of a mm). Then write \
-    values/fit.toml: fit.press, the smallest clearance at which a pin goes in pressed and \
-    holds, and fit.slip, the smallest at which it slides and turns, with status \"measured\" \
-    and printer and filament as source. Joints read them: hole(d, l, value(\"fit.slip\")).";
+/// What to do next, the answer's `next`; the measured values go to `place`.
+fn next(place: &str) -> String {
+    format!(
+        "Build it and export it (export {{parts: [\"Fit sample\"], format: \"3mf\"}}); the human \
+         prints it flat as it lies, tries a pin in every hole from the top and says which holes \
+         fit (the number at a hole is its clearance in hundredths of a mm). Then write {place}: \
+         fit.press, the smallest clearance at which a pin goes in pressed and holds, and \
+         fit.slip, the smallest at which it slides and turns, with status \"measured\" and printer \
+         and filament as source. Joints read them: hole(d, l, value(\"fit.slip\"))."
+    )
+}
 
 /// The arguments of a call, checked.
 #[derive(Debug, PartialEq)]
@@ -106,8 +124,8 @@ impl Sample {
     }
 
     /// The part file: the numbers of this sample in a script the human
-    /// may change.
-    pub(super) fn script(&self) -> String {
+    /// may change; the measured values go to `place`.
+    fn script(&self, place: &str) -> String {
         let clearances: Vec<String> = self.clearances.iter().map(|c| format!("{c:?}")).collect();
         let clearances = clearances.join(", ");
         format!(
@@ -116,9 +134,9 @@ impl Sample {
 // this filament (written by the MCP tool fit_sample; change it freely).
 // Print it flat as it lies and try a pin in every hole from the top. The
 // number at a hole is its clearance per side in hundredths of a mm. Then
-// write values/fit.toml: fit.press, the smallest clearance at which a pin
-// goes in when pressed and holds; fit.slip, the smallest at which it slides
-// in and turns; status \"measured\", printer and filament as source.
+// write {place}:
+// fit.press, the smallest clearance at which a pin goes in when pressed and
+// holds; fit.slip, the smallest at which it slides in and turns; status \"measured\", printer and filament as source.
 // Joints then read them: hole(d, l, value(\"fit.slip\")).
 
 part(\"{PART}\", #{{}}, |deps| {{
@@ -163,30 +181,78 @@ part(\"{PART}\", #{{}}, |deps| {{
     }
 }
 
-/// Files to write: project-relative path and text.
-pub(super) type Texts = Vec<(String, String)>;
+/// What a sample writes and says.
+pub(super) struct Written {
+    /// Files to write: project-relative path and text.
+    pub(super) files: Vec<(String, String)>,
+    /// What was kept, and why.
+    pub(super) warnings: Vec<String>,
+    /// The answer's `next`.
+    pub(super) next: String,
+}
 
-/// The files of a sample: the part file, the values unless the project
-/// has them, and the font of the labels unless it has it. `Err` names an
-/// argument or a part file that is there; the warnings name what was kept.
-pub(super) fn files(root: &Path, sample: &Sample) -> Result<(Texts, Vec<String>), String> {
+/// The files of a sample: the part file and the values the project does
+/// not have. `Err` names a part file that is there.
+pub(super) fn files(root: &Path, sample: &Sample) -> Result<Written, String> {
     if root.join(PART_FILE).exists() {
         return Err(format!(
             "{PART_FILE} is there: change it with file_write (its numbers are at the top), or \
              ask the human to remove it for a new sample"
         ));
     }
-    let mut files = vec![(PART_FILE.to_owned(), sample.script())];
-    let mut warnings = Vec::new();
-    if root.join(VALUES_FILE).exists() {
-        warnings.push(format!(
-            "{VALUES_FILE} is there and kept: fit.press and fit.slip must be in it for joints \
-             that read them"
-        ));
-    } else {
-        files.push((VALUES_FILE.to_owned(), VALUES.to_owned()));
+    let (values, warnings, place) = match Values::load(root) {
+        Ok(known) => values(root, &known),
+        Err(e) => {
+            let warning = format!(
+                "the values of the project do not load ({e}), so {VALUES_FILE} is not written: \
+                 repair them, then define fit.press and fit.slip"
+            );
+            (None, vec![warning], VALUES_FILE.to_owned())
+        }
+    };
+    let part = (PART_FILE.to_owned(), sample.script(&place));
+    let files = std::iter::once(part).chain(values).collect();
+    Ok(Written { files, warnings, next: next(&place) })
+}
+
+/// The values file with what the project does not define yet (an id
+/// defined twice in `values/` keeps every value from loading), warnings
+/// about what is kept, and where the measured values go.
+fn values(root: &Path, known: &Values) -> (Option<(String, String)>, Vec<String>, String) {
+    let homes = VALUES.map(|(id, _)| known.get(id).map(|v| v.file.display().to_string()));
+    let (mut there, mut missing, mut entries) = (Vec::new(), Vec::new(), String::new());
+    for ((id, entry), home) in VALUES.iter().zip(&homes) {
+        if let Some(home) = home {
+            there.push(format!("{id} in {home}"));
+        } else {
+            missing.push(*id);
+            entries.push_str(entry);
+        }
     }
-    Ok((files, warnings))
+    let mut warnings = Vec::new();
+    if !there.is_empty() {
+        warnings.push(format!("the project has {}: kept", there.join(" and ")));
+    }
+    let kept = root.join(VALUES_FILE).exists();
+    if kept && !missing.is_empty() {
+        warnings.push(format!(
+            "{VALUES_FILE} is there and kept: {} must be added for joints that read them",
+            missing.join(" and ")
+        ));
+    }
+    let file = (!kept && !missing.is_empty())
+        .then(|| (VALUES_FILE.to_owned(), format!("{VALUES_HEAD}{entries}")));
+    (file, warnings, places(&homes))
+}
+
+/// Where the measured values go: the file of both, or of each.
+fn places(homes: &[Option<String>; 2]) -> String {
+    let [press, slip] = homes.each_ref().map(|home| home.as_deref().unwrap_or(VALUES_FILE));
+    if press == slip {
+        press.to_owned()
+    } else {
+        format!("{press} (fit.press) and {slip} (fit.slip)")
+    }
 }
 
 /// The font of the labels and its licence, written where they are missing.
@@ -206,11 +272,6 @@ pub(super) fn font(root: &Path) -> Result<Vec<Value>, String> {
         written.push(json!({"path": relative, "bytes": bytes.len()}));
     }
     Ok(written)
-}
-
-/// The answer's `next`.
-pub(super) fn next() -> &'static str {
-    NEXT
 }
 
 #[cfg(test)]

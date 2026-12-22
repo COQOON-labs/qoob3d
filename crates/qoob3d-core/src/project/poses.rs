@@ -18,7 +18,8 @@
 
 use std::collections::HashMap;
 
-use super::pose::{ARRANGE_GAP_MM, PrintPose, turn_to_fit};
+use super::plates::lying;
+use super::pose::PrintPose;
 use crate::mesh::TriMesh;
 use crate::mesh::printing::{PrintSurfaces, Printing};
 
@@ -200,14 +201,6 @@ pub fn turn_down(down: [f64; 3]) -> Option<([f64; 3], f64)> {
     Some(if largest < 0.0 { (axis.map(|c| -c + 0.0), -degrees) } else { (axis, degrees) })
 }
 
-/// Whether `posed` has room on `bed`, as it lies or turned about Z, as an
-/// export lays it (AG-SV-11).
-fn fits(posed: &TriMesh, size: V, bed: &Bed) -> bool {
-    let room = bed.size.map(|side| f64::from(side - 2.0 * ARRANGE_GAP_MM));
-    (size[0] <= room[0] && size[1] <= room[1])
-        || turn_to_fit(&[posed], bed.size, ARRANGE_GAP_MM, bed.corner).is_some()
-}
-
 /// The candidate that points `down` to the bed with the turns `rotate`.
 fn judged(
     mesh: &TriMesh,
@@ -226,7 +219,9 @@ fn judged(
         rejected.push(Rejected::NoFlatContact);
     }
     if let Some(bed) = bed {
-        if !fits(&posed, size_mm, bed) {
+        // As an export lays it (AG-SV-11).
+        let size = [size_mm[0] as f32, size_mm[1] as f32];
+        if lying(&[&posed], size, bed.size, bed.corner).is_none() {
             rejected.push(Rejected::DoesNotFitTheBed);
         }
         if size_mm[2] > f64::from(bed.height) {

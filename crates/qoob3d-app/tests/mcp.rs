@@ -1570,6 +1570,29 @@ fn ag_mc_18_render_cuts_the_bodies_open_at_a_section() {
     mcp.finish();
 }
 
+/// A view without perspective has no place its camera stands at: which
+/// side is cut away follows from where it looks, however far from the
+/// middle of a long part the plane lies.
+#[test]
+fn ag_mc_18_a_section_far_from_the_middle_is_cut_from_the_side_of_the_view() {
+    let p = Project::new("mcp-section-far", "");
+    p.write("parts/cup.rhai", "part(\"Cup\", #{}, |deps| box(20, 200, 20));\n");
+    let mut mcp = Mcp::open(&p);
+    for (view, offset, side) in [
+        ("front", -95, "y < -95"),
+        ("front", 95, "y < 95"),
+        ("back", 95, "y > 95"),
+        ("back", -95, "y > -95"),
+        ("iso", -95, "y < -95"),
+    ] {
+        let section = json!({"view": view, "section": {"plane": "xz", "offset": offset}});
+        let (result, pixels) = pictured(&mut mcp, &p, &section, (320, 240));
+        assert_eq!(result["views"][0]["cut_away"], json!(side), "{view}: {result}");
+        assert!(pixels.extent(is_cut).0 > 500, "{view} at {offset}: the picture shows the cut");
+    }
+    mcp.finish();
+}
+
 #[test]
 fn ag_mc_19_render_marks_the_walls_that_are_too_thin() {
     let p = Project::new("mcp-thin", "");
@@ -3541,6 +3564,44 @@ fn ag_mc_25_camera_edges_gives_the_visible_edges_in_pixels() {
     mcp.finish();
 }
 
+/// `kinds` chooses the lines before `max_lines` cuts the list: a long
+/// outline must not push out the creases that were asked for.
+#[test]
+fn ag_mc_25_the_limits_of_camera_edges_count_only_the_kinds_asked_for() {
+    let p = Project::new("mcp-edges-kinds", "");
+    p.write("parts/cube.rhai", "part(\"Cube\", #{}, |deps| box(10, 10, 10));\n");
+    let mut mcp = Mcp::open(&p);
+    // From a corner above: one outline, the longest line, and three creases.
+    let mut found = |extra: Value| {
+        let mut call = json!({"camera": {"eye": [-60, -80, 65], "target": [0, 0, 5]}});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            call[key] = value.clone();
+        }
+        let answer = mcp.call("camera_edges", &call);
+        let result = answer.ok().clone();
+        let kinds: Vec<String> = result["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["kind"].as_str().map(str::to_owned))
+            .collect();
+        (kinds, result, answer.envelope["warnings"].to_string())
+    };
+    let (kinds, all, _) = found(json!({}));
+    assert_eq!(kinds, ["outline", "crease", "crease", "crease"], "{all}");
+    let (kinds, result, warnings) = found(json!({"kinds": ["crease"], "max_lines": 2}));
+    assert_eq!(kinds, ["crease", "crease"], "{result}");
+    assert_eq!(result["dropped"], json!(1), "one more crease: {result}");
+    assert!(!warnings.contains("no edge"), "{warnings}");
+    let (kinds, result, warnings) = found(json!({"kinds": ["outline"], "max_lines": 1}));
+    assert_eq!((kinds.len(), &result["dropped"]), (1, &json!(0)), "{result}");
+    assert_eq!(warnings, "[]", "no outline is left out");
+    // The three creases are shorter than this, the outline is not asked for.
+    let (kinds, result, _) = found(json!({"kinds": ["outline"], "min_px": 200}));
+    assert_eq!((kinds.len(), &result["short"]), (1, &json!(0)), "{result}");
+    mcp.finish();
+}
+
 #[test]
 fn ag_mc_25_camera_edges_takes_parts_scripts_limits_and_any_camera() {
     let p = Project::new("mcp-edges-options", "");
@@ -4312,6 +4373,67 @@ fn ag_mc_33_fit_sample_writes_a_plate_of_clearances_and_assumed_values() {
     mcp.finish();
 }
 
+/// The clearances may live in any file of `values/`: a second definition
+/// would keep all values of the project from loading.
+#[test]
+fn ag_mc_33_a_sample_defines_no_value_the_project_has() {
+    let entry =
+        |id: &str| format!("[{id}]\nvalue = 0.15\nsource = \"P1S, PLA\"\nstatus = \"measured\"\n");
+    let sample = json!({"pin_d": 3, "depth": 4, "clearances": [0.1], "labels": false});
+    let place = |values: &Value, id: &str| {
+        let all = values["values"].as_array().cloned().unwrap_or_default();
+        all.into_iter().find(|v| v["id"] == json!(id)).map(|v| v["file"].clone())
+    };
+
+    // Both are in another file: only the part is written.
+    let p = Project::new("mcp-fit-joints", "");
+    p.write("values/joints.toml", &format!("{}{}", entry("fit.press"), entry("fit.slip")));
+    let mut mcp = Mcp::open(&p);
+    let answer = mcp.call("fit_sample", &sample);
+    let result = answer.ok().clone();
+    assert!(!p.path("values/fit.toml").exists(), "{result}");
+    assert_eq!(result["files"].as_array().map(Vec::len), Some(1), "{result}");
+    assert!(
+        answer.envelope["warnings"].to_string().contains("values/joints.toml"),
+        "{}",
+        answer.envelope
+    );
+    let script = std::fs::read_to_string(p.path("parts/fit_sample.rhai")).expect("the script");
+    for text in [result["next"].to_string(), script] {
+        assert!(text.contains("values/joints.toml") && !text.contains("fit.toml"), "{text}");
+    }
+    let values = mcp.call("values", &json!({})).ok().clone();
+    assert_eq!(place(&values, "fit.slip"), Some(json!("values/joints.toml")), "{values}");
+    assert_eq!(fit_bodies(&mut mcp).len(), 2, "a plate and a pin: the project still builds");
+    mcp.finish();
+
+    // One is: the other is written.
+    let p = Project::new("mcp-fit-half", "");
+    p.write("values/joints.toml", &entry("fit.slip"));
+    let mut mcp = Mcp::open(&p);
+    let answer = mcp.call("fit_sample", &sample);
+    let next = answer.ok()["next"].to_string();
+    assert!(next.contains("values/joints.toml") && next.contains("values/fit.toml"), "{next}");
+    let values = mcp.call("values", &json!({})).ok().clone();
+    assert_eq!(place(&values, "fit.press"), Some(json!("values/fit.toml")), "{values}");
+    assert_eq!(place(&values, "fit.slip"), Some(json!("values/joints.toml")), "{values}");
+    mcp.finish();
+
+    // The values do not load: which ids are there is not known.
+    let p = Project::new("mcp-fit-broken", "");
+    p.write("values/joints.toml", "[fit.slip\n");
+    let mut mcp = Mcp::open(&p);
+    let answer = mcp.call("fit_sample", &sample);
+    answer.ok();
+    assert!(!p.path("values/fit.toml").exists(), "{}", answer.envelope);
+    assert!(
+        answer.envelope["warnings"].to_string().contains("values/joints.toml"),
+        "{}",
+        answer.envelope
+    );
+    mcp.finish();
+}
+
 /// A boat as a kit: a red hull; a white deck that sinks 0.02 mm into it
 /// (they touch) with two pockets of different depth, and a dark inlay of
 /// two bodies that fills them and may print inside the deck; a red ramp
@@ -4417,8 +4539,10 @@ fn ag_kt_01_02_a_kit_is_reported_as_a_whole() {
     assert_eq!(kinds, expected, "{report}");
     assert!(worst(&report, "overlaps")[0].starts_with("Hull and Ramp share"), "{report}");
     assert!(worst(&report, "seen_support")[0].starts_with("Inlay: 16.0 mm²"), "{report}");
+    // The inlay needs support on a seen face, which breaks a rule; the ramp
+    // only costs more than its best pose.
     let poses = worst(&report, "pose_not_best");
-    assert!(poses[0].starts_with("Ramp:") && poses[1].starts_with("Inlay:"), "{poses:?}");
+    assert!(poses[0].starts_with("Inlay:") && poses[1].starts_with("Ramp:"), "{poses:?}");
     one_warning_per_note(&answer.envelope);
 
     // Two AMS slots: three filaments mean swapping spools between plates.
@@ -4473,6 +4597,69 @@ fn ag_kt_01_02_a_multicolour_piece_comes_first_and_a_kit_exports_by_name() {
     ] {
         mcp.call(tool, &arguments).refused(words, what);
     }
+    mcp.finish();
+}
+
+/// The total of the problem `kind` of a kit report.
+fn total(report: &Value, kind: &str) -> Value {
+    let problems = report["problems"].as_array().cloned().unwrap_or_default();
+    problems.iter().find(|p| p["kind"] == json!(kind)).map_or(Value::Null, |p| p["total"].clone())
+}
+
+/// A piece that prints several times costs several times: the totals two
+/// variants of a split are compared by count every copy.
+#[test]
+fn ag_kt_02_the_totals_count_every_copy_of_a_piece() {
+    let p = Project::new("mcp-kit-copies", "");
+    p.write(
+        "parts/kit.rhai",
+        "part(\"Ramp\", #{ pose: #{ count: 2 }, visible: #{ facing: \"+z\", within: 30 } }, |deps|\n\
+         extrude(polygon([[0, 0], [100, 0], [100, 17.632698]]), 20).rotate(\"x\", 90));\n\
+         part(\"Studs\", #{ pose: #{ count: 3 } }, |deps|\n\
+         union([box(10, 10, 1), box(4, 4, 0.5).move(20, 0, 0.5)]));\n",
+    );
+    let mut mcp = Mcp::open(&p);
+    let report = mcp.call("kit_report", &json!({})).ok().clone();
+    assert_eq!(report["totals"]["pieces"], json!(5), "{report}");
+    // Per piece as it is, once.
+    assert!(near(&piece(&report, "Ramp")["seen_stepped_mm2"], SLOPE), "{report}");
+    assert_eq!(piece(&report, "Studs")["starts"], json!(1), "{report}");
+    let totals = &report["totals"];
+    assert!(near(&totals["seen_stepped_mm2"], 2.0 * SLOPE), "{report}");
+    assert!(near(&total(&report, "seen_terraces"), 2.0 * SLOPE), "{report}");
+    // The small stud begins 0.5 mm above the bed: 4 x 4 mm, three times.
+    assert!(near(&totals["seen_overhang_mm2"], 48.0), "{report}");
+    assert!(near(&total(&report, "seen_support"), 48.0), "{report}");
+    assert_eq!(totals["starts"], json!(3), "{report}");
+    assert!(near(&total(&report, "starts_in_air"), 3.0), "{report}");
+    mcp.finish();
+}
+
+/// A pose that cannot be printed is worse than one that costs more, also
+/// when it would cost less than the best.
+#[test]
+fn ag_kt_02_a_pose_that_breaks_a_rule_comes_before_one_that_only_costs() {
+    let p = Project::new("mcp-kit-rules", "");
+    // The spar stands 300 mm high, too high for the printer; nothing of it
+    // has steps so. Lying on its base both slopes have (30 mm wide, 4 high).
+    p.write(
+        "parts/kit.rhai",
+        "part(\"Spar\", #{}, |deps| extrude(polygon([[-15, 0], [15, 0], [0, 4]]), 300));\n\
+         part(\"Ramp\", #{ visible: #{ facing: \"+z\", within: 30 } }, |deps|\n\
+         extrude(polygon([[0, 0], [100, 0], [100, 17.632698]]), 20).rotate(\"x\", 90));\n",
+    );
+    let mut mcp = Mcp::open(&p);
+    let report = mcp.call("kit_report", &json!({})).ok().clone();
+    let spar = piece(&report, "Spar");
+    assert_eq!(spar["pose"]["rejected"], json!(["too_high"]), "{spar}");
+    let cost = |v: &Value| v["cost_mm2"].as_f64().unwrap_or(f64::NAN);
+    assert!(cost(&spar["best"]) > cost(&spar["pose"]) + 1000.0, "the best costs more: {spar}");
+    let poses = worst(&report, "pose_not_best");
+    assert!(poses[0].starts_with("Spar:") && poses[1].starts_with("Ramp:"), "{poses:?}");
+    // What the pose of the ramp costs more than its best; the spar adds nothing.
+    let ramp = piece(&report, "Ramp");
+    let more = cost(&ramp["pose"]) - cost(&ramp["best"]);
+    assert!(near(&total(&report, "pose_not_best"), more), "{more}: {report}");
     mcp.finish();
 }
 

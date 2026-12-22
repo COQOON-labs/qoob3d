@@ -47,6 +47,9 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind.
+    pub const ALL: [Self; 3] = [Self::Outline, Self::Crease, Self::Border];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Outline => "outline",
@@ -57,8 +60,10 @@ impl Kind {
 }
 
 /// Which edges are wanted.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    /// The kinds that are listed; lines of another kind count nowhere.
+    pub kinds: Vec<Kind>,
     /// Faces that meet at more than this angle make a crease, degrees.
     pub crease_deg: f64,
     /// Lines shorter than this are left out, pixels.
@@ -69,7 +74,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { crease_deg: 25.0, min_px: 8.0, max_lines: 200 }
+        Self { kinds: Kind::ALL.to_vec(), crease_deg: 25.0, min_px: 8.0, max_lines: 200 }
     }
 }
 
@@ -371,7 +376,7 @@ pub fn visible_edges(
     meshes: &[&TriMesh],
     view: &PhotoView,
     size: [f64; 2],
-    settings: Settings,
+    settings: &Settings,
 ) -> Edges {
     visible_edges_of(meshes, &vec![true; meshes.len()], view, size, settings)
 }
@@ -383,7 +388,7 @@ pub fn visible_edges_of(
     listed: &[bool],
     view: &PhotoView,
     size: [f64; 2],
-    settings: Settings,
+    settings: &Settings,
 ) -> Edges {
     let Some((_, _, back)) = view.pinhole.axes() else { return Edges::default() };
     let scene = Scene::of(meshes);
@@ -394,7 +399,8 @@ pub fn visible_edges_of(
     let mut next = scene.positions.len() as Node;
     let mut runs = Vec::new();
     for (ends, triangles) in scene.edges() {
-        if let Some(kind) = kind(&scene, eye, &triangles, crease_cos) {
+        let kind = kind(&scene, eye, &triangles, crease_cos);
+        if let Some(kind) = kind.filter(|kind| settings.kinds.contains(kind)) {
             runs.extend(sight.runs(kind, ends, &triangles, &mut next));
         }
     }

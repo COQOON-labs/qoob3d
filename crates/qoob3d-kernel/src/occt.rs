@@ -130,6 +130,7 @@ pub(crate) mod ffi {
         fn qoob3d_distance(a: &TopoDS_Shape, b: &TopoDS_Shape, max: f64) -> Result<f64>;
         fn qoob3d_volume(shape: &TopoDS_Shape, relative_error: f64) -> Result<f64>;
         fn qoob3d_is_valid(shape: &TopoDS_Shape) -> Result<bool>;
+        fn qoob3d_has_freeform(shape: &TopoDS_Shape) -> Result<bool>;
         fn qoob3d_solid_count(shape: &TopoDS_Shape) -> Result<u32>;
 
         fn qoob3d_primitive(kind: u32, dims: &[f64]) -> Result<UniquePtr<TopoDS_Shape>>;

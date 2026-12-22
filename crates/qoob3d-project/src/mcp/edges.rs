@@ -23,7 +23,6 @@ struct Request {
     parts: Vec<String>,
     source: Option<String>,
     settings: Settings,
-    kinds: Vec<Kind>,
     model: bool,
 }
 
@@ -42,36 +41,29 @@ impl Request {
                 })? as usize
             }
         };
+        let wrong = "kinds must be an array of \"outline\", \"crease\", \"border\"";
+        let kinds = match &args["kinds"] {
+            Value::Null => default.kinds,
+            Value::Array(names) if !names.is_empty() => names
+                .iter()
+                .map(|name| Kind::ALL.into_iter().find(|kind| name.as_str() == Some(kind.name())))
+                .collect::<Option<_>>()
+                .ok_or(wrong)?,
+            _ => return Err(wrong.into()),
+        };
         let settings = Settings {
+            kinds,
             crease_deg: number(&args["crease_deg"], "crease_deg", 1.0..=179.0)?
                 .unwrap_or(default.crease_deg),
             min_px: number(&args["min_px"], "min_px", 0.0..=10_000.0)?.unwrap_or(default.min_px),
             max_lines,
-        };
-        let all = [Kind::Outline, Kind::Crease, Kind::Border];
-        let kinds = match &args["kinds"] {
-            Value::Null => all.to_vec(),
-            Value::Array(names) if !names.is_empty() => names
-                .iter()
-                .map(|name| all.into_iter().find(|kind| name.as_str() == Some(kind.name())))
-                .collect::<Option<_>>()
-                .ok_or("kinds must be an array of \"outline\", \"crease\", \"border\"")?,
-            _ => return Err("kinds must be an array of \"outline\", \"crease\", \"border\"".into()),
         };
         let model = match &args["model_points"] {
             Value::Null => false,
             Value::Bool(model) => *model,
             _ => return Err("model_points must be true or false".into()),
         };
-        Ok(Self {
-            camera,
-            size: [width as f64, height as f64],
-            parts,
-            source,
-            settings,
-            kinds,
-            model,
-        })
+        Ok(Self { camera, size: [width as f64, height as f64], parts, source, settings, model })
     }
 }
 
@@ -140,14 +132,14 @@ fn found(project: &ProjectDir, request: &Request) -> anyhow::Result<(Value, Vec<
     let view = request.camera.view(request.size);
     view.pinhole.extrinsics().context("the camera looks nowhere: eye and target are one point")?;
     let Edges { lines, short, dropped } =
-        visible_edges_of(&meshes, &listed, &view, request.size, request.settings);
-    let wanted: Vec<&Line> = lines.iter().filter(|l| request.kinds.contains(&l.kind)).collect();
-    if wanted.is_empty() {
-        warnings.push(
-            "no edge of the model is in the picture: the camera looks past it, or it is too \
-             small for min_px; render with this camera shows what it sees"
-                .to_owned(),
-        );
+        visible_edges_of(&meshes, &listed, &view, request.size, &request.settings);
+    if lines.is_empty() {
+        let kinds: Vec<&str> = request.settings.kinds.iter().map(|kind| kind.name()).collect();
+        warnings.push(format!(
+            "no edge of the model (kinds {}) is in the picture: the camera looks past it, or it \
+             is too small for min_px; render with this camera shows what it sees",
+            kinds.join(", ")
+        ));
     }
     if dropped > 0 {
         warnings.push(format!(
@@ -160,7 +152,7 @@ fn found(project: &ProjectDir, request: &Request) -> anyhow::Result<(Value, Vec<
         "width": request.size[0],
         "height": request.size[1],
         "focal_px": rounded(view.focal_px(request.size[1]), 2),
-        "lines": wanted.iter().map(|l| line(l, &names, request.model)).collect::<Vec<_>>(),
+        "lines": lines.iter().map(|l| line(l, &names, request.model)).collect::<Vec<_>>(),
         "short": short,
         "dropped": dropped,
     });

@@ -190,6 +190,29 @@ pub fn turn_to_fit(
     margin: f32,
     corner: [f32; 2],
 ) -> Option<f64> {
+    centred(meshes, bed, margin, corner, 1..180)
+}
+
+/// Whether the outline of an object that is not turned has room in the
+/// middle of the bed, as [`turn_to_fit`] judges it.
+pub(super) fn fits_centred(
+    meshes: &[&TriMesh],
+    bed: [f32; 2],
+    margin: f32,
+    corner: [f32; 2],
+) -> bool {
+    centred(meshes, bed, margin, corner, 0..1).is_some()
+}
+
+/// The best of `turns` (whole degrees) for an object in the middle of the
+/// bed.
+fn centred(
+    meshes: &[&TriMesh],
+    bed: [f32; 2],
+    margin: f32,
+    corner: [f32; 2],
+    turns: std::ops::Range<u32>,
+) -> Option<f64> {
     let points: Vec<[f64; 2]> = meshes
         .iter()
         .flat_map(|mesh| mesh.positions.iter().map(|p| [f64::from(p[0]), f64::from(p[1])]))
@@ -202,7 +225,7 @@ pub fn turn_to_fit(
     let room = [bed[0] - 2.0 * margin, bed[1] - 2.0 * margin];
     let zone = corner.map(|c| if c > 0.0 { f64::from(c) + margin } else { 0.0 });
     let mut best: Option<(f64, f64)> = None;
-    for deg in 1..180u32 {
+    for deg in turns {
         let (s, c) = f64::from(deg).to_radians().sin_cos();
         let turned: Vec<[f64; 2]> =
             outline.iter().map(|p| [c * p[0] - s * p[1], s * p[0] + c * p[1]]).collect();

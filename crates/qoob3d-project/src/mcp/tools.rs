@@ -771,7 +771,8 @@ const TOOLS: [Tool; 29] = [
          \"Fit sample\", a plate (depth thick) with a row of through holes for a pin of pin_d, \
          each with one of the clearances per side and its number engraved (hundredths of a \
          mm), and as many loose pins on a foot. values/fit.toml gets fit.press 0.1 and \
-         fit.slip 0.2 as assumptions unless it is there. Printed once per printer and \
+         fit.slip 0.2 as assumptions, unless it is there or another file of values/ defines \
+         them. Printed once per printer and \
          filament and tried by the human, the clearances that fit become measured values \
          that joints read: hole(d, l, value(\"fit.slip\")). Answer: {part, files, clearances, \
          pin_d, depth, next}. Refused when parts/fit_sample.rhai is there: change it with \
@@ -810,13 +811,13 @@ const TOOLS: [Tool; 29] = [
          the best pose if it is clearly better, its plate and whether it fits the bed. Answer: \
          {kit, settings, printer, multicolor, slots, totals: {pieces, colours, plates, \
          multicolour_pieces, seen_overhang_mm2, seen_stepped_mm2, starts, overlaps}, problems: \
-         [{kind, count, total?, unit?, worst (largest first), more}] with the kinds in the \
+         [{kind, count, total?, unit?, worst (first what breaks a rule, then the largest), more}] with the kinds in the \
          order they cost (filament_changes, ams_slots, overlaps, seen_support, starts_in_air, \
          off_bed, pose_not_best, no_good_pose, seen_terraces), pieces: [{part, color, count, \
          bodies, seen_declared, seen_overhang_mm2, seen_stepped_mm2, starts, height_mm, \
          layers, filaments, plate, fits, pose: {rank, of, ok, rejected, cost_mm2, pose}, \
          best?, guests?, print_with?}], overlaps?}. Compare two variants of a split by their \
-         totals; plates are laid out as export with project does.",
+         totals, which count every copy of a piece (pieces list them once); plates are laid out as export with project does.",
         &[
             ("kit", Kind::Text, false, "The kit; default: the parts named, else all parts."),
             ("parts", Kind::Names, false, "Instead of kit: part names."),
@@ -1304,7 +1305,8 @@ impl Bound<'_> {
     fn fit_sample(&self, args: &Value) -> Result<Reply, Refusal> {
         let sample = fit::Sample::parse(args).map_err(bad_request)?;
         let root = self.project.dir();
-        let (files, warnings) = fit::files(root, &sample).map_err(bad_request)?;
+        let fit::Written { files, warnings, next } =
+            fit::files(root, &sample).map_err(bad_request)?;
         // The font first: the part is discovered with its labels.
         let font = if sample.labels { fit::font(root).map_err(bad_request)? } else { Vec::new() };
         let given: Vec<(&str, &str)> =
@@ -1318,7 +1320,7 @@ impl Bound<'_> {
         answer["clearances"] = json!(sample.clearances);
         answer["pin_d"] = json!(sample.pin_d);
         answer["depth"] = json!(sample.depth);
-        answer["next"] = json!(fit::next());
+        answer["next"] = json!(next);
         Ok(Reply::Warned(answer, warnings))
     }
 

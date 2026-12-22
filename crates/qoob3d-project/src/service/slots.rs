@@ -15,6 +15,7 @@
 //! slot. Otherwise the service runs without a budget and logs why.
 
 use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -97,17 +98,25 @@ pub(crate) struct Slots {
 impl Slots {
     /// The slots in [`runtime_dir`], made private to the user.
     pub(crate) fn new() -> Self {
-        use std::os::unix::fs::DirBuilderExt as _;
         let dir = runtime_dir();
-        let made = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
-        let checked = made
-            .map_err(|e| format!("cannot be made: {e}"))
-            .and_then(|()| usable(&dir, rustix::process::geteuid().as_raw()));
+        let checked = make(&dir);
         if let Err(e) = &checked {
             tracing::warn!("no worker budget, {} {e}", dir.display());
         }
         Self { dir: checked.ok().map(|()| dir) }
     }
+}
+
+/// Makes `dir`, private to the user, if it is not there; why it cannot
+/// hold the slots.
+fn make(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("cannot be made: {e}"))?;
+    usable(dir, rustix::process::geteuid().as_raw())
 }
 
 /// Whether `dir` is a folder (no symlink) owned by the user `uid`: in a
@@ -135,25 +144,45 @@ impl Slots {
         budget.filter(|n| *n > 0).unwrap_or_else(default_budget)
     }
 
-    /// A free slot, if there is one; with no runtime folder always one.
+    /// A free slot, if there is one; with no runtime folder always one, and
+    /// also when the locks cannot be made or taken: that is not a busy
+    /// budget, and a job must not wait for it forever.
     pub(crate) fn try_take(&self) -> Option<Option<Slot>> {
         let Some(dir) = &self.dir else {
             return Some(None);
         };
-        (0..self.budget()).find_map(|i| take(dir, i).map(Some))
+        for i in 0..self.budget() {
+            match take(dir, i) {
+                Ok(Some(slot)) => return Some(Some(slot)),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("working without a worker budget: {e}");
+                    return Some(None);
+                }
+            }
+        }
+        None
     }
 }
 
-fn take(dir: &Path, i: usize) -> Option<Slot> {
+/// The slot `i`, `None` if another worker holds it. A runtime folder that
+/// is gone (temporary folders are cleaned) is made again.
+fn take(dir: &Path, i: usize) -> Result<Option<Slot>, String> {
     let path = dir.join(format!("slot-{i}.lock"));
-    let file = File::options().create(true).truncate(false).write(true).open(&path);
-    let file = file.map_err(|e| tracing::warn!("{}: {e}", path.display())).ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(Slot(file)),
-        Err(TryLockError::WouldBlock) => None,
-        Err(TryLockError::Error(e)) => {
-            tracing::warn!("locking {}: {e}", path.display());
-            None
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let open = || File::options().create(true).truncate(false).write(true).open(&path);
+    let file = match open() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            tracing::warn!("the runtime folder {} is gone, it is made again", dir.display());
+            make(dir).map_err(|e| format!("{} {e}", dir.display()))?;
+            open()
         }
+        opened => opened,
+    };
+    let file = file.map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Slot(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(failed(e)),
     }
 }

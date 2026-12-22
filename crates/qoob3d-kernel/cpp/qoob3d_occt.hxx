@@ -60,6 +60,8 @@ double qoob3d_distance(const TopoDS_Shape &a, const TopoDS_Shape &b, double max)
 // Volume; `relative_error` > 0 integrates adaptively up to that error.
 double qoob3d_volume(const TopoDS_Shape &shape, double relative_error);
 bool qoob3d_is_valid(const TopoDS_Shape &shape);
+// Whether any face is not a plane, cylinder, cone, sphere or torus.
+bool qoob3d_has_freeform(const TopoDS_Shape &shape);
 // The solids of a shape (compounds are flattened).
 uint32_t qoob3d_solid_count(const TopoDS_Shape &shape);
 
