@@ -14,6 +14,8 @@ shapes on the thread that called `script::run`; the app runs scripts in worker p
 - `opencascade-sys` is a fork in `third_party/` (ADR-0004), used with the feature `builtin`
   (OCCT built from source into `target/OCCT`). Every change there belongs in the fork's
   `README.md` (LGPL).
+- `rhai` is a copy of 1.27.0 in `third_party/` with one upstream fix (AG-SC-42, ADR-0053):
+  same-named functions of two modules were mixed up. Its `README.md` says when to drop it.
 - Tests check real geometry: volume, `MeshReport::is_watertight()`, normal direction,
   number of edges (seams must not appear as edges).
 

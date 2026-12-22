@@ -117,7 +117,7 @@ subcommands here.
   parts builds what loads and then fails with those errors.
 - `build.rs`: `QOOB3D_KERNEL_FINGERPRINT` (WS-PRE-02), SHA-256 over the files of
   `qoob3d-kernel` (`Cargo.toml`, `build.rs`, `cpp/`, `src/`), of `third_party/opencascade-sys`
-  and of the `qoob3d-core` files the kernel runs (`CORE`; since `print_report` also
+  and `third_party/rhai`, and of the `qoob3d-core` files the kernel runs (`CORE`; since `print_report` also
   `mesh/printing.rs`, `project/faces.rs`, `project/pose.rs`), and over the kernel's packages in
   `Cargo.lock` (of a path package only its normal and build dependencies, `PATH_PACKAGES`);
   `worker/tests.rs` recomputes it with a second lock reader, so a stale fingerprint fails,

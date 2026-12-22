@@ -81,7 +81,8 @@ caches the answer by the bytes of the file and its literally imported modules.
 - **The kernel fingerprint** (WS-PRE-02) is SHA-256 at build time, computed by
   `qoob3d-project/build.rs` (`rerun-if-changed` on every input), over the files of
   `qoob3d-kernel` (`Cargo.toml`, `build.rs`, `cpp/`, `src/`) and of the OCCT fork
-  `third_party/opencascade-sys` (its `Cargo.toml` pins the OCCT version), over the files of
+  `third_party/opencascade-sys` (its `Cargo.toml` pins the OCCT version) and the Rhai copy
+  `third_party/rhai` (ADR-0053), over the files of
   `qoob3d-core` whose code the kernel runs while it builds (lettering, mesh import and its
   zip reader, mesh welding; not tasks or project folder code, which change often and would
   rebuild every part each time), and over `name version source` of every package the kernel
